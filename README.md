@@ -1,0 +1,360 @@
+# immich-deb
+
+Build and publish a native (Docker-free) Debian 13 package of [Immich](https://immich.app)
+from any upstream release tag, for your own APT repository.
+
+```sh
+cp config.env.example config.env && $EDITOR config.env    # once: set MAINTAINER
+./build-immich-deb.sh 3.4.2 --check                         # preflight (first run installs build tools)
+./build-immich-deb.sh 3.4.2                                 # build (from scratch or as an upgrade)
+./publish-immich-deb.sh --init --url file:///srv/apt/immich \
+    ~/immich-deb-build/out/immich_3.4.2-1_amd64.deb         # first time: creates the repository
+sudo cp /srv/apt/immich/immich.sources /etc/apt/sources.list.d/   # this machine as a client
+sudo apt update && sudo apt install immich
+```
+
+Later releases: build the new version, publish it without `--init`, then `sudo apt upgrade`
+on the clients (see [Releasing a new version](#releasing-a-new-version)).
+
+The package installs Immich under `/opt/immich` with its own Node.js, Jellyfin FFmpeg, a
+libvips image stack (HEIC/HEVC, JPEG XL, camera RAW) and, from Immich 3.4.0, restic for FUTO
+Backups. It runs Immich as the `immich` system user via `immich.service` and uses Debian's
+PostgreSQL 17 with VectorChord and Valkey. Machine learning (faces, smart search, OCR) is off
+by default because the ML service is not packaged; `README.Debian` in the installed package
+explains how to enable it.
+
+> **Read [Licensing](#licensing) before sharing packages you build.** The build scripts are
+> free software; the packages they produce contain components whose licences restrict
+> redistribution.
+
+## Requirements
+
+- Debian 13 (trixie) on **amd64 or arm64** (builds are native: build each architecture on
+  a machine of that architecture), 2+ CPUs and 4 GB RAM.
+- Disk: about 10 GB free for the workspace. After a first build it holds about 4.5 GB, and
+  4–5 GB after `--prune 1` (the pnpm download store is kept and grows a little with each
+  release). Each build adds a ~235 MB package to `out/` and each published version ~235 MB
+  to the repository; neither is pruned automatically (see `--prune` and `--prune-pool`).
+- Time, measured on 2-vCPU, 4 GB VMs: a first build took 36–45 minutes (image stack 18–22,
+  application 3–7, packaging 4, Lintian 6–7). Building a new Immich version reuses the
+  cached components: about 13 minutes when only the application changed, about 35 when the
+  release also moved to a new base image (the image stack is recompiled; 3.3.6 → 3.4.0 did).
+  Rebuilding with changed packaging only takes about 11 minutes. arm64 builds
+  have not been timed yet; expect a Raspberry Pi to take several times longer.
+- Unprivileged user namespaces (`unshare -rm`), enabled by default on Debian.
+- A user with working `sudo` (both scripts install missing tools with `apt-get`;
+  publishing writes the repository with `sudo install`). On Debian, `sudo` is not set up if
+  a root password was given during installation.
+- Network access to a Debian mirror, GitHub (github.com, codeload.github.com,
+  raw.githubusercontent.com and its release downloads), ghcr.io, nodejs.org,
+  registry.npmjs.org, gitlab.freedesktop.org, download.geonames.org and (for publishing)
+  repo.pigsty.io.
+- To serve the repository to other machines: a web server for `/srv/apt` (not set up by
+  this kit). A single machine can use `--url file:///srv/apt/immich` instead.
+
+Clients need nothing beyond Debian and this repository: the package's dependencies come
+from Debian (PostgreSQL 17, pgvector, Valkey, …) except VectorChord
+(`postgresql-17-vchord`), which Debian does not ship. `publish-immich-deb.sh --init` (and
+`--mirror`) copies it into the repository from the Pigsty repository, after verifying
+Pigsty's signed index against the key fingerprint pinned in `config.env`
+(`MIRROR_*` settings); only that key is trusted, even if Pigsty's key file holds others.
+The signed index must also be for the right suite, unexpired, and not older than the one
+mirrored last time (its date is kept in the repository's `.mirror-state/`), so an old
+signed index cannot be replayed.
+
+## build-immich-deb.sh
+
+`build-immich-deb.sh <version> [--check] [--revision N] [--message TEXT] [--workspace DIR]
+[--no-lintian] [--clean] [--accept-upstream] [--prune N]`
+
+Releases from 3.3.x on are supported. Components a release does not have are left out
+of its package and its documentation: FUTO Backups (restic, restic-proxy and
+`@futo-org/backups-orchestrator-api`) and the `native_core` notices first appear in 3.4.0.
+
+Everything the package contains is derived from the Immich source at tag `v<version>`:
+
+| Pinned by Immich | Read from | Used for |
+|---|---|---|
+| Node.js, pnpm | `mise.lock` (URL + SHA-256) | build and bundled runtime |
+| extism, extism-js, binaryen | `mise.lock` | building the core plugin (WASM) |
+| Jellyfin FFmpeg | `mise.lock` | bundled `/opt/immich/runtime/ffmpeg` |
+| restic, restic-proxy (3.4.0+) | `server/Dockerfile` image digests (pulled from ghcr.io) | bundled `/opt/immich/runtime/restic` |
+| base-server-prod image | `server/Dockerfile` → image label → `immich-app/base-images` commit | libvips/libheif/libjxl/LibRaw/ImageMagick/jpegli revisions and patches, reverse-geocoding data |
+
+Node.js, pnpm, extism, binaryen and FFmpeg are verified against the SHA-256 in `mise.lock`,
+the restic images against their registry digests, the image-stack sources by their git
+commit, and npm packages against `pnpm-lock.yaml`. Not pinned: the reverse-geocoding data,
+which base-images itself downloads unversioned from geonames.org (it changes daily; the
+copy is cached per base-images revision and its checksums are stored in the package as
+`/opt/immich/build/geodata/SOURCE-SHA256SUMS` and in the `.buildinfo` file), and the licence
+texts copied into the package documentation.
+
+**From scratch or upgrade.** The workspace (`WORKSPACE` in `config.env`) caches each
+component by its pin:
+
+```
+cache/      downloads (by sha256) and the pnpm store
+tools/      node-<v>, pnpm-<v>, extism-<v>, extism-js-<v>, binaryen-<v>
+src/        immich-<v> checkouts, base-images-<rev>, image-stack sources
+build/      app-<v>, ffmpeg-<v>, restic-<digest>, imagestack-<rev> (+ sharp bindings),
+            geodata-<rev>, docs-...
+stage/      staging tree (assembled for each build, deleted once the package is built)
+out/        immich_<v>-<rev>_<arch>.deb (+ .sha256, .buildinfo, .lintian); a package is
+            built and checked in out/.incoming/ and moved here only after every check
+state/      changelog and last build (version, revision, input fingerprint)
+xdg/, tmp/  private HOME, config, caches and temporary files of the build
+logs/
+```
+
+An empty workspace builds everything; the image stack alone took 18 minutes on 2 vCPUs.
+Building a newer version in the same workspace reuses every component whose pin did not
+change, typically leaving only the application build, and continues the Debian changelog
+with an entry listing the component changes.
+
+**Debian revision** (unless `--revision` is given): `1` for a new upstream version; the same
+revision again if nothing that goes into the package changed; previous + 1 when the same
+upstream version is rebuilt with different inputs (upstream pins, `packaging/`, the build
+script and the `lib/` files it uses, and the package settings in `config.env`: `MAINTAINER`,
+`DIST`, `COPYRIGHT_YEARS`, `STATIC_DEPENDS`). Publishing settings (`REPO_KEY`, `MIRROR_*`),
+the publishing, comparison, drift, smoke-test and workspace-pruning helpers, and comment lines
+of the build script (its help text) do not count. Builds are
+reproducible: every timestamp is the changelog date, so rebuilding identical inputs gives a
+byte-identical package, which the publish script accepts as already published.
+
+The cached application build and image stack also record the recipe that built them (the
+application-build commands in the build script, comment lines aside, and
+`lib/build-image-stack.sh`); when that recipe changes they are rebuilt, not reused.
+
+Other options: `--clean` deletes this version's application build and its packages in
+`out/` before building. `--prune N` keeps the N newest versions: their sources, application
+builds, the newest package of each in `out/` (older revisions are deleted), and the tools,
+FFmpeg, restic, image-stack, geodata builds and downloads they use. Everything else in the
+workspace is deleted, including interrupted clones and the image-library sources in
+`src/image-stack`, which are fetched again only if the image stack is rebuilt (the pnpm store
+is left alone). `--message` adds a changelog line and therefore needs a new revision.
+A version older than the last one built in a workspace is refused (older packages stay
+available from the repository pool). Only fully built and checked packages ever appear in
+`out/`: an interrupted build leaves at most a partial file in `out/.incoming/` (cleared by
+the next build), and a build that fails Lintian leaves only its `.lintian` report.
+
+The image stack is compiled with prefix `/opt/immich/runtime/vips` inside an unprivileged
+mount namespace, so building never touches `/opt`, even where Immich is installed.
+
+## publish-immich-deb.sh
+
+`publish-immich-deb.sh [--init] [--url URL] [--key-name NAME] [--mirror] [--repo DIR]
+[--dist NAME] [--component NAME] [--arches LIST] [--key FPR] [--keyring FILE] [--replace]
+[--prune-pool N] [file.deb ...]`
+
+Copies packages into `pool/`, regenerates `Packages` for each architecture, writes `Release`
+and signs it (`InRelease`, `Release.gpg`). Nothing in the repository changes until the
+signature verifies against apt's keyring for the repository. Indexes are also published by
+hash (`Acquire-By-Hash`) and the signed `Release` goes last, so clients never see a mix of
+old and new files, and every file is written under a temporary name and renamed into place,
+so nobody reads a half-written one. It refuses to overwrite a pool file with different
+content unless `--replace` is given: clients that already downloaded a version reject a
+changed file under the same version, so bump the revision instead. It also refuses a `.deb`
+that does not read back completely (a truncated copy passes `dpkg-deb --info`, so the whole
+archive is read), whose architecture the repository does not index, or that does not match
+the `.sha256` file next to it. It refuses to publish a repository in which no version of a
+package it provides (VectorChord) satisfies the newest `immich`'s dependency on it, as
+mirroring a VectorChord outside Immich's range or `--prune-pool` could otherwise leave.
+Only one publish per repository runs at a time (from any user or copy of the kit), and it
+warns when the signing key, or the subkey that signs, expires within 180 days. With no
+`.deb` arguments it only re-signs.
+
+## Setting up a repository
+
+On the machine that will serve the repository, once:
+
+```sh
+./publish-immich-deb.sh --init --url http://<repository-host>/immich
+```
+
+`--init` is idempotent: run again without `--url`, it keeps the URL clients were given; run
+again with a new `--url` (the server moved to another address), it rewrites the client file
+`immich.sources` and keeps the same signing key, and clients fetch that file again. It:
+
+1. creates `/srv/apt/immich/{pool,dists}` (change with `--repo`);
+2. uses the key in `REPO_KEY` (`config.env`), or generates a **passphrase-less** signing key
+   (so publishing can run unattended; protect that account) and writes its fingerprint to
+   `config.env`;
+3. installs the public key as `/etc/apt/keyrings/immich-archive-keyring.gpg` on this
+   machine (the publisher verifies every signature against it). It refuses if that file
+   already holds a different key;
+4. puts the public key and a ready `immich.sources` into the repository root, so clients
+   can fetch both;
+5. mirrors VectorChord (see [Requirements](#requirements)) into the pool;
+6. signs the indexes and prints the client commands.
+
+Run `./publish-immich-deb.sh --mirror` later to pick up a newer VectorChord within the
+`MIRROR_PACKAGES` version pattern.
+
+It does not configure a web server: serve `/srv/apt` over HTTP so that the `--url` points
+at the repository directory (nginx: `location /immich/ { alias /srv/apt/immich/; }`).
+
+On each client:
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL http://<repository-host>/immich/immich-archive-keyring.gpg | sudo tee /etc/apt/keyrings/immich-archive-keyring.gpg >/dev/null
+curl -fsSL http://<repository-host>/immich/immich.sources | sudo tee /etc/apt/sources.list.d/immich.sources >/dev/null
+sudo apt update && sudo apt install immich
+```
+
+The client trusts the repository because the key it fetched matches the signatures; fetch
+it over a network you trust (or copy it out of band), since plain HTTP does not
+authenticate the key itself.
+
+## Both architectures (amd64 and arm64)
+
+The build script builds for the machine it runs on (`dpkg --print-architecture`), taking the
+matching Node.js, pnpm, FFmpeg, restic and native modules from the same upstream pins. To serve
+both architectures from one repository:
+
+1. build on an amd64 machine and on an arm64 machine (e.g. a Raspberry Pi 4/5 with Debian 13).
+   Each workspace numbers its own revisions, so a first build on the Pi is `-1` even when
+   amd64 is already at `-5`. Pass the amd64 revision explicitly (`--revision 5`) so both
+   architectures carry the same package version and mixed clients upgrade together;
+2. copy the arm64 `.deb` to the repository host and publish both there:
+
+   ```sh
+   scp pi:immich-deb-build/out/immich_3.4.2-5_arm64.deb .
+   ./publish-immich-deb.sh ~/immich-deb-build/out/immich_3.4.2-5_amd64.deb immich_3.4.2-5_arm64.deb
+   ```
+
+The repository indexes amd64 and arm64, VectorChord is mirrored for both (`MIRROR_ARCHES`), and
+the client `immich.sources` does not pin an architecture, so every client installs its own.
+
+Status: the arm64 code paths (platform pins, OCI image selection, prebuild pruning, mirroring)
+are in place and the amd64 build was re-verified after adding them, but no arm64 package has
+been built on real hardware yet.
+
+## Releasing a new version
+
+```sh
+./build-immich-deb.sh 3.5.0 --check      # preflight: spots upstream changes early
+./build-immich-deb.sh 3.5.0              # ~13 min when only the application changed
+./publish-immich-deb.sh ~/immich-deb-build/out/immich_3.5.0-1_amd64.deb
+```
+
+Clients then run `sudo apt update && sudo apt upgrade`. If the build stops on an upstream
+recipe change, see the drift guard under [Safeguards](#safeguards). To change only the
+packaging of the version already published, rebuild it: it gets the next revision, which
+apt treats as an upgrade.
+
+## On the client
+
+`apt install immich` creates the `immich` system user, an `immich` database (with its
+extensions, VectorChord added to `shared_preload_libraries` in `conf.d/immich-vchord.conf`,
+merged with any libraries already listed, and PostgreSQL restarted once) in Debian's
+PostgreSQL 17 `main` cluster, and starts `immich.service` on port 2283. Photos and videos go
+to `/data/immich` (created on the first installation only; later upgrades never change its
+owner, permissions or mount), settings to `/opt/immich/config/immich.env`, logs to the
+journal (`journalctl -u immich`). `pigz` is recommended (installed by default): Immich's own
+nightly database backups use it for faster compression when it is present. When PostgreSQL
+or Valkey restarts, including during their own package updates and unattended security
+updates, Immich follows: it stops with them and starts again with them. `apt remove` stops
+Immich and keeps everything else; `apt purge` also keeps `/data/immich`, the configuration
+and the database, which hold your library (installing again later checks and dumps that
+database like an upgrade, using the release Immich recorded in it). The package always uses
+the PostgreSQL 17 `main` cluster, also when an older cluster from a Debian 12 upgrade is
+still present, and writes that cluster's port into `immich.env`. Machine learning, upgrades and rollback:
+`/usr/share/doc/immich/README.Debian`.
+
+## Signing key
+
+`--init` generates the key in the publishing user's `~/.gnupg` with no passphrase and a
+5-year expiry, and records its fingerprint as `REPO_KEY` in `config.env`. **Back up
+`~/.gnupg` and `config.env`**: with the key lost, every client has to be given a new one.
+
+Before the key expires (`gpg --list-keys "$REPO_KEY"` shows the date), extend it. An expired
+key can no longer sign, so publishing stops. Clients check signatures against their own copy
+of the public key, which still carries the old date, so they need the updated copy too:
+
+```sh
+. ./config.env
+gpg --quick-set-expire "$REPO_KEY" 5y
+gpg --export "$REPO_KEY" | sudo tee /etc/apt/keyrings/immich-archive-keyring.gpg \
+    /srv/apt/immich/immich-archive-keyring.gpg >/dev/null
+./publish-immich-deb.sh                  # re-sign the indexes
+```
+
+Then on each client, re-run the first `curl` line of the client commands above.
+
+## Repository size
+
+Every published package stays in `pool/` (~235 MB per version and architecture); that is
+what makes a rollback to an older version possible. To keep only the newest versions of
+each package and architecture:
+
+```sh
+./publish-immich-deb.sh --prune-pool 3
+```
+
+At least 2 are always kept, so the version before the current one stays available for a
+rollback. The files are deleted only after the new indexes no longer list them. Note that
+packaging rebuilds count as versions too (3.4.2-5 and 3.4.2-6 are two).
+
+## Safeguards
+
+| Stage | What it guards against |
+|---|---|
+| **Preflight** (every build; `--check` runs only this) | Resolves every pin, confirms the checkout matches the tag, checks assumed paths and that the tool downloads (Node.js, pnpm, extism, extism-js, binaryen, FFmpeg) answer; the first run on a machine also installs the build dependencies. The database extensions `postgresql-setup` creates are read from the release's own schema declaration (`server/src/schema/index.ts`), so a release that adds one needs no kit change. |
+| **Upstream drift guard** (`lib/drift.py`, `upstream-reviewed/`) | This kit re-implements upstream recipes, so it compares them with a reviewed snapshot: base-images' `server/Dockerfile`, `sources/*.sh` and component list; Immich's `server/Dockerfile`, mise tool names and install/build tasks, `package.json` build scripts and `workspace:` dependencies. Versions and digests are normalised out (they are read automatically). Any other change stops the build with a diff: update the kit, then re-run with `--accept-upstream` to record the review. |
+| **Isolation** | The build re-executes itself under `env -i` in its own process group (an interrupt stops every child). `HOME`, XDG directories, `TMPDIR` and the pnpm store live in the workspace, so user configuration cannot leak in and nothing is written outside it. `/tmp` is not used (it is a small tmpfs on Debian 13). |
+| **Network** | Connect and stall timeouts for every download; downloads, git and `pnpm install` are retried. Every completed component has a `.done` marker, so a re-run resumes. |
+| **Smoke test** (`lib/smoke-test.sh`) | The staged tree is mounted at `/opt/immich` in a private namespace and checked: every ELF object resolves its libraries; node, ffmpeg, ffprobe, vips and (when bundled) restic run; sharp uses the bundled libvips with HEIF, JPEG XL and ImageMagick; a real HEVC HEIC decodes; AVIF/JXL/JPEG/WebP round-trip; exiftool runs; the server's module graph imports; the CLI runs; web UI, geodata and core plugin are present. |
+| **Lintian** | Any error or warning fails the build (changelog lines over 80 characters are caught right after the changelog is written, before the slow Lintian run). `state/` is only updated after every check passes. |
+| **Upgrades (in the package)** | Immich migrates its schema in one transaction at start. Before every upgrade to a different Immich release (also when installing over a removed, not purged, older version) the package dumps the database to `/data/immich/backups/pre-upgrade/` (under `IMMICH_MEDIA_LOCATION` if the media directory was moved; newest 5 kept; revision-only upgrades and reinstalls take none) and refuses to install an older Immich release; reinstalling after `apt purge` (which keeps the database) is checked the same way, against the release Immich recorded in the database. No dump is written into a missing or empty media directory (a disk that is not mounted): the upgrade stops instead, and the media directory itself is only ever created on the first installation. If PostgreSQL is down at that moment (upgraded in the same apt run), the dump is deferred to the package's configuration, still before Immich starts; from the unpacking of the new version until it is configured, Immich is runtime-masked, so a PostgreSQL start in between cannot run the new release early. `Depends` pins VectorChord/pgvector to the ranges Immich accepts (each semver operator translated for Debian revisions; anything else, such as `^`, stops the build); when an extension package changes, a dpkg trigger dumps the database (rotated separately, so extension dumps never push out the release-upgrade dump a rollback needs) and updates the extension as the postgres superuser (stopping and masking Immich while it restarts PostgreSQL, and starting Immich again even if the update fails). `immich.service` requires PostgreSQL and Valkey and is wanted by both, so it stops and starts with them. If an upgrade or removal is refused or fails, the installed version starts Immich again, unless its own deferred dump is still pending. A persistently failing service stops after 10 attempts in 10 minutes instead of restarting forever (`systemctl reset-failed immich && systemctl start immich` once the cause is fixed). `postgresql-17` is a direct dependency. Rollback: `/usr/lib/immich/restore-dump <dump>` takes a safety dump of the current database (if that fails, nothing changes and Immich is put back as it was), then drops and recreates the database from a dump (a plain `pg_restore --clean` would leave the newer release's tables behind and break the next upgrade) and leaves Immich masked, so a PostgreSQL restart cannot start the newer release on the restored database; then install the older version and unmask; steps in `README.Debian`. |
+| **Licence checks** | Stops if the Immich licence field, the restic/restic-proxy licences (when FUTO Backups is present), or Jellyfin's fdk-aac pin change, if a release depends on a `@futo-org` package without shipping the restic images (or ships only one of them), or if a template placeholder cannot be filled. `native_core/NOTICES` is copied into the package when the release has it. |
+
+`lib/debdiff.py old.deb new.deb` compares two packages (files, contents, modes, control
+fields) by streaming them, without unpacking to disk.
+
+## Layout
+
+```
+build-immich-deb.sh       main build
+publish-immich-deb.sh     repository publishing
+config.env.example        settings template (copy to config.env, which git ignores)
+lib/pins.py               reads pins from mise.lock, Dockerfile and package.json
+lib/oci.py                anonymous ghcr.io client (labels, file extraction), digest-verified
+lib/build-image-stack.sh  image stack and sharp binding builder (runs in the namespace)
+lib/drift.py              upstream recipe snapshots and comparison
+lib/smoke-test.sh         functional checks of the staged tree
+lib/debdiff.py            package comparison
+lib/mirror.py             verified copy of packages from another signed APT repository
+lib/prune.sh              workspace bookkeeping for --prune
+lib/js-license-inventory.mjs  per-package JavaScript licence list
+packaging/                DEBIAN scripts, systemd unit, helpers, doc templates (@PLACEHOLDERS@)
+upstream-reviewed/        reviewed upstream recipes (AGPL-3.0, see its NOTICE)
+```
+
+## Licensing
+
+**This kit** (scripts, packaging templates, helpers) is licensed under the GNU General Public
+License, version 3 or later; see [LICENSE](LICENSE). The reviewed copies of upstream build
+recipes in [`upstream-reviewed/`](upstream-reviewed/NOTICE) remain under Immich's and
+base-images' AGPL-3.0.
+
+The kit contains no third-party binaries; it downloads them from their upstream projects at
+build time. **The packages it builds do contain them**, under different licences. The
+package's `/usr/share/doc/immich/copyright` and `README.Debian` document every component.
+Before sharing a built package with anyone, note:
+
+| Component | Licence | Consequence |
+|---|---|---|
+| Immich | AGPL-3.0 | Distribution requires offering the corresponding source; the package records the exact upstream commit. |
+| Jellyfin FFmpeg (bundled binary) | GPL-3.0-or-later, **with fdk-aac statically linked** | Upstream FFmpeg classes libfdk_aac as *nonfree* (not combinable with a GPL build); Jellyfin removes that check. The FSF and Debian consider the Fraunhofer FDK licence GPL-incompatible, so redistributing this binary is legally doubtful. Immich never uses `libfdk_aac` (its AAC setting maps to FFmpeg's native `aac` encoder), but Debian's own FFmpeg is no drop-in replacement: Immich uses Jellyfin-only filters such as `tonemapx`. |
+| restic-proxy and `@futo-org/backups-orchestrator-api` (FUTO, Immich 3.4.0 and later) | FUTO Source First License 1.1 | Both serve Immich's built-in FUTO Backups feature; the orchestrator library is a dependency of Immich's server itself. Non-commercial use only; copies may be passed on only free of charge, for non-commercial purposes, with the licence text; no sublicensing. |
+| libde265 (HEVC decoding, from Debian) | LGPL-3.0 | HEVC is patent-encumbered in some countries. |
+| VectorChord (`postgresql-17-vchord`, mirrored from Pigsty) | AGPL-3.0 or Elastic License 2.0, at your choice | Mirrored unmodified as a separate package. Under AGPL-3.0, redistribution requires offering the source ([tensorchord/VectorChord](https://github.com/tensorchord/VectorChord)). |
+| Other JavaScript dependencies, Node.js, libvips stack, geodata | various permissive and LGPL, CC-BY-4.0, public domain | Listed per package in the installed documentation. |
+
+In short: build packages for your own use. Publishing built packages or a public APT
+repository means taking on the redistribution questions above, foremost fdk-aac. The clean
+solution would be an FFmpeg built from Jellyfin's sources without fdk-aac, which this kit
+does not do.
+
+This project is not affiliated with Immich, FUTO or Jellyfin.

@@ -1,0 +1,106 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Restore Immich's database from a dump taken by this package (pre-upgrade, extension or
+# before-restore dumps, pg_dump custom format), e.g. to roll back an upgrade. Immich's own
+# nightly backups (backups/immich-db-backup-*.sql.gz) are plain SQL and are restored through
+# Immich itself, not with this tool. Run as root:
+#
+#   /usr/lib/immich/restore-dump [--yes] <file.dump>
+#
+# The database is dropped and recreated from the dump (pg_restore --create). Restoring
+# into the existing database instead (pg_restore --clean) only replaces the objects the
+# dump contains: tables a newer Immich release added would survive, and its migrations
+# would then fail on the next upgrade. Before dropping, the current database is dumped
+# too (immich-before-restore-<date>.dump, unless IMMICH_SKIP_PREUPGRADE_BACKUP=1), so
+# the restore itself can be undone. Immich is stopped first and left stopped and
+# runtime-masked (immich.service is wanted by PostgreSQL, whose next start would otherwise
+# start the installed, possibly newer, release on the restored database and migrate it):
+# install the Immich version the dump belongs to (if it is older), then unmask and start it
+# (the final messages give the commands).
+set -eu
+
+DB=immich
+
+@DUMP_FUNCTIONS@
+
+log() { printf 'immich-restore-dump: %s\n' "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+q() { runuser -u postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 "$@"; }
+
+yes=0
+[ "${1:-}" = --yes ] && { yes=1; shift; }
+[ $# -eq 1 ] || { echo "usage: $0 [--yes] <file.dump>" >&2; exit 2; }
+file=$1
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -f "$file" ] || die "$file not found"
+# Dumps are root-only: root reads the file, pg_restore (as postgres) gets it on stdin.
+cat "$file" | runuser -u postgres -- pg_restore --list >/dev/null 2>&1 ||
+    die "$file is not a pg_dump custom-format archive (Immich's own .sql.gz backups are restored through Immich)"
+q -c "SELECT 1" postgres >/dev/null 2>&1 || die "PostgreSQL is not running (systemctl start postgresql)"
+
+media=$(immich_media)
+DUMP_DIR=$media/backups/pre-upgrade
+
+exists=$(q -c "SELECT 1 FROM pg_database WHERE datname = '$DB'" postgres)
+if [ "$exists" = 1 ] && [ "${IMMICH_SKIP_PREUPGRADE_BACKUP:-}" != 1 ] && ! media_ready "$media"; then
+    media_not_ready_message "$media"
+    die "nothing changed"
+fi
+if [ "$yes" != 1 ]; then
+    printf 'This replaces the database "%s" with the contents of\n  %s\nand stops Immich. Continue? [y/N] ' "$DB" "$file"
+    read -r answer
+    case $answer in y|Y|yes|YES) ;; *) log "cancelled"; exit 1 ;; esac
+fi
+
+was_active=0 was_masked=0
+if [ -d /run/systemd/system ]; then
+    [ "$(systemctl is-enabled immich.service 2>/dev/null || true)" != masked-runtime ] || was_masked=1
+    systemctl mask --runtime immich.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet immich.service; then
+        was_active=1
+        log "stopping Immich"
+        systemctl stop immich.service
+    fi
+fi
+# Before the database is dropped, nothing has changed: put Immich back as it was.
+undo_stop() {
+    [ -d /run/systemd/system ] || return 0
+    [ "$was_masked" = 1 ] || { systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
+                               systemctl reset-failed immich.service >/dev/null 2>&1 || true; }
+    [ "$was_active" = 0 ] || systemctl start immich.service || true
+}
+
+if [ "$exists" = 1 ]; then
+    if [ "${IMMICH_SKIP_PREUPGRADE_BACKUP:-}" = 1 ]; then
+        log "not dumping the current database first (IMMICH_SKIP_PREUPGRADE_BACKUP=1)"
+    else
+        [ -d "$media/backups" ] || install -d -o immich -g immich -m 0750 "$media/backups"
+        install -d -o root -g root -m 0700 "$DUMP_DIR"
+        safety="$DUMP_DIR/immich-before-restore-$(date +%Y%m%d-%H%M%S).dump"
+        log "dumping the current database to $safety first"
+        if ! runuser -u postgres -- pg_dump -Fc -d "$DB" > "$safety.part"; then
+            rm -f "$safety.part"
+            undo_stop
+            die "dump of the current database failed; nothing changed"
+        fi
+        chmod 0600 "$safety.part"; mv "$safety.part" "$safety"
+    fi
+    # --force ends other sessions (a psql left open, a previous Immich still exiting) and
+    # drops in one step, so nothing can reconnect in between.
+    log "dropping database $DB"
+    runuser -u postgres -- dropdb --force "$DB"
+fi
+
+log "restoring $file"
+if ! cat "$file" | runuser -u postgres -- pg_restore --create --exit-on-error -d postgres; then
+    die "restore failed. The previous database is in ${safety:-(no safety dump taken)}; restore it with: $0 ${safety:-<file>}"
+fi
+owner=$(q -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '$DB'" postgres)
+[ "$owner" = immich ] || die "restored database $DB is owned by '$owner', not immich"
+migrations=$(q -d "$DB" -c "SELECT count(*) FROM kysely_migrations" 2>/dev/null || echo "?")
+log "restored database $DB ($migrations Immich migrations)."
+log "Immich is stopped and masked until you choose the release that matches this database."
+log "1. If the dump belongs to an older Immich release, install that release first:"
+log "     sudo env IMMICH_ALLOW_DOWNGRADE=1 IMMICH_SKIP_PREUPGRADE_BACKUP=1 apt install immich=<old version>"
+log "2. Then (packages built before this tool masked Immich do not lift the mask themselves):"
+log "     sudo systemctl unmask --runtime immich; sudo systemctl reset-failed immich; sudo systemctl start immich"

@@ -1,0 +1,11 @@
+server: build = nest build
+web: build = vite build
+web: build:stats = BUILD_STATS=true vite build
+web: prepare = svelte-kit sync
+packages/cli: build = vite build
+packages/cli: build:dev = vite build --sourcemap true
+packages/sdk: build = tsc
+packages/plugin-sdk: build = node esbuild.js && tsc --emitDeclarationOnly && tsc-alias
+packages/plugin-core: build = pnpm build:tsc && pnpm build:wasm
+packages/plugin-core: build:tsc = plugin-sdk prepareBuild && tsc --noEmit && node esbuild.js
+packages/plugin-core: build:wasm = extism-js dist/index.js -i dist/index.d.ts -o dist/plugin.wasm

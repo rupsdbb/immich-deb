@@ -1,0 +1,162 @@
+immich private Debian package — licensing notes
+================================================
+
+This is a private, non-commercial package and is not part of Debian. It
+bundles components whose licences limit who may receive copies.
+
+@IF_FUTO@
+restic-proxy (FUTO Source First License 1.1)
+  /opt/immich/runtime/restic/bin/restic-proxy and the JavaScript package
+  @futo-org/backups-orchestrator-api are under the FUTO Source First
+  License 1.1. That licence allows non-commercial use only. Copies may be
+  given to others only free of charge and for non-commercial purposes, and
+  this licence text must go with every copy (see
+  LICENSE-FUTO-Source-First-1.1). The licence cannot be sublicensed or
+  transferred.
+
+@ENDIF_FUTO@
+FFmpeg and fdk-aac
+  /opt/immich/runtime/ffmpeg is the Jellyfin FFmpeg @FFMPEG_VERSION@ GPL build. It
+  statically contains fdk-aac-stripped (commit @FDK_COMMIT_SHORT@), a Fedora-approved
+  fork of the Fraunhofer FDK AAC library with the HE-AAC and HE-AACv2
+  profiles removed.
+
+  Upstream FFmpeg treats libfdk_aac as "nonfree". A build that combines
+  libfdk_aac with --enable-gpl is reported as "not legally redistributable".
+  Jellyfin patches that check out
+  (debian/patches/0029-remove-fdk-aac-from-nonfree.patch). The FSF and
+  Debian consider the FDK licence incompatible with the GPL. Debian ships
+  fdk-aac only in non-free and does not link it into its ffmpeg.
+
+  Using this binary yourself does not trigger the GPL's distribution terms.
+  Giving copies to others (including through an APT repository other people
+  can reach) relies on Jellyfin's view that the stripped FDK licence is
+  compatible. That question has not been settled independently here.
+
+  Before giving this package to anyone else, consider replacing the bundled
+  FFmpeg with a build that has no libfdk-aac. Immich's transcoding settings
+  use FFmpeg's built-in "aac" encoder, not libfdk_aac.
+
+Machine learning and OCR (off by default)
+  The Immich machine-learning service (face recognition, smart search,
+  duplicate detection, OCR) is not part of this package, so machine
+  learning is switched off by default. Without that, every upload would log
+  errors trying to reach the Docker hostname immich-machine-learning.
+
+  The ML master switch defaults through IMMICH_MACHINE_LEARNING_ENABLED=false
+  in immich.service. OCR is also saved as off on first install, by
+  /usr/lib/immich/apply-defaults, so enabling ML later does not turn OCR
+  on as well.
+
+  To use ML, run the immich-machine-learning service somewhere and then
+  either:
+    - in Administration -> Settings -> Machine Learning, switch it on, set
+      the URL, and choose which features to use; or
+    - add IMMICH_MACHINE_LEARNING_ENABLED=true and
+      IMMICH_MACHINE_LEARNING_URL=http://host:3003 to
+      /opt/immich/config/immich.env and restart immich.
+
+Upgrades and rollback
+  Immich migrates its database schema itself when it starts. All pending migrations run
+  in one transaction: if one fails nothing is changed and the new version refuses to
+  start, with the old schema intact.
+
+  Before every upgrade to a different Immich release (also when installing over a
+  removed or purged older version: both keep the database; after a purge the release is
+  read from Immich's own version_history table) the package dumps the database (pg_dump,
+  custom format) to
+    /data/immich/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
+  (under IMMICH_MEDIA_LOCATION from immich.env if you moved the media directory) and keeps
+  the newest 5 (IMMICH_PREUPGRADE_KEEP=<n>, at least 1, changes it). Packaging-only
+  upgrades (3.4.2-5 to 3.4.2-6) and reinstalls run the same Immich, which migrates
+  nothing, so they take no dump. The upgrade stops if the dump fails, and also if the
+  media directory is missing or empty (its disk not mounted): no dump is written onto the
+  filesystem underneath, and the media directory itself is only ever created on the first
+  installation. If PostgreSQL is not running at that moment (its own package is being
+  upgraded in the same apt run), the dump is taken later in the same run, when this
+  package is configured and before Immich starts; if that dump fails, Immich stays
+  stopped and the configuration reports the error (fix it, then:
+  sudo dpkg --configure -a). Until that dump is taken, Immich stays stopped even if another
+  version is installed instead, unless it is the release the database belongs to (the
+  one upgraded from), which needs no dump. Immich's own nightly database
+  backups (Administration -> Settings -> Backup) are separate and also stay enabled.
+
+  From the unpacking of the new version until it is configured, Immich is runtime-masked
+  (systemctl mask --runtime), so that nothing (such as PostgreSQL being restarted by its
+  own package) can start the new release before its dump and database preparation. If an
+  upgrade failed half-way and Immich does not start afterwards:
+    sudo systemctl unmask --runtime immich; sudo systemctl reset-failed immich
+    sudo systemctl start immich
+  (A reboot also clears the mask.)
+
+  Installing an older Immich release is refused, because Immich cannot run on a
+  database migrated by a newer release. To roll back an upgrade:
+    sudo /usr/lib/immich/restore-dump \
+        /data/immich/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
+    sudo env IMMICH_ALLOW_DOWNGRADE=1 IMMICH_SKIP_PREUPGRADE_BACKUP=1 \
+        apt install immich=<old version>
+    sudo systemctl unmask --runtime immich; sudo systemctl reset-failed immich
+    sudo systemctl start immich
+  restore-dump stops Immich and runtime-masks it (otherwise the next start of
+  PostgreSQL would start the installed, newer release on the restored database, which
+  would migrate it again), dumps the current database (immich-before-restore-<date>.dump,
+  so the restore can be undone), then DROPS the database and recreates it from the dump.
+  Restoring into the existing database with "pg_restore --clean" is not enough: it only
+  replaces what the dump contains, so tables the newer release added survive, and the
+  next upgrade then fails when its migrations try to create them again. By hand, the
+  equivalent is:
+    sudo systemctl mask --runtime immich; sudo systemctl stop immich
+    sudo -u postgres dropdb immich
+    sudo cat <dump> | sudo -u postgres pg_restore --create --exit-on-error -d postgres
+  (The dumps are readable by root only, hence "sudo cat". The repository keeps older
+  versions in its pool.) restore-dump handles the package's own dumps; Immich's own
+  nightly backups (backups/immich-db-backup-*.sql.gz) are plain SQL and are restored
+  through Immich itself. Photos in /data/immich are not touched by upgrades or rollbacks.
+  The media directory is created on the first installation only; its owner, permissions
+  or mount are never changed afterwards.
+
+  PostgreSQL extensions: the package depends on the VectorChord and pgvector versions
+  this Immich release supports, so apt will not install incompatible ones. When an
+  extension package is upgraded, a dpkg trigger runs /usr/lib/immich/db-extensions, which
+  dumps the database to the same directory as the pre-upgrade dumps
+  (immich-extensions-<extension>-<old>-to-<new>-<date>.dump; the newest 5 of these are
+  kept separately, so they never push out a release-upgrade dump), stops and
+  runtime-masks Immich, restarts PostgreSQL once (vchord is preloaded), runs ALTER
+  EXTENSION ... UPDATE as the postgres superuser (Immich's own database role may not),
+  and starts Immich again (also if the update fails, so that it reports the problem).
+  If Immich ever reports that it cannot update an extension, run
+    sudo /usr/lib/immich/db-extensions
+
+  PostgreSQL cluster: Immich always uses the PostgreSQL 17 "main" cluster, also if an
+  older cluster (for example 15/main after an upgrade from Debian 12) is still present;
+  the first installation writes that cluster's port into immich.env (DB_PORT).
+
+  PostgreSQL and Valkey updates: immich.service requires both, so stopping either stops
+  Immich, and it is wanted by both, so starting either starts an enabled Immich again.
+  Debian's PostgreSQL package stops and later starts the cluster as separate steps
+  during its upgrades (including unattended security updates); Immich follows it.
+
+  If Immich keeps failing to start (for example while an extension is broken), systemd
+  stops retrying after 10 attempts in 10 minutes. Once the cause is fixed:
+    sudo systemctl reset-failed immich && sudo systemctl start immich
+
+  Preloaded libraries: VectorChord must be in PostgreSQL's shared_preload_libraries.
+  The package keeps that list in
+    /etc/postgresql/17/main/conf.d/immich-vchord.conf
+  which PostgreSQL reads after postgresql.conf, so a value set in postgresql.conf alone
+  would be overridden. On every configure the package merges every library listed in
+  postgresql.conf, conf.d/ and postgresql.auto.conf into that file, plus vchord. To add or
+  remove a library, edit immich-vchord.conf (keep vchord) and restart PostgreSQL. If a
+  setting read later (postgresql.auto.conf from ALTER SYSTEM, or a conf.d file sorting
+  after immich-vchord.conf, or a line in postgresql.conf below include_dir) lacks vchord,
+  the package stops with a message naming it.
+
+Source availability
+  Immich:            https://github.com/immich-app/immich  (tag v@IMMICH_VERSION@)
+  Jellyfin FFmpeg:   https://github.com/jellyfin/jellyfin-ffmpeg  (tag v@FFMPEG_VERSION@)
+  fdk-aac-stripped:  https://gitlab.freedesktop.org/wtaymans/fdk-aac-stripped
+                     (commit @FDK_COMMIT@)
+@IF_FUTO@
+  restic (FUTO):     https://github.com/futo-org/restic
+  FUTO backups:      https://github.com/futo-org/backups  (@RESTIC_PROXY_TAG@)
+@ENDIF_FUTO@

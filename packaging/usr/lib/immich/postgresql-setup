@@ -1,0 +1,265 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+CONFIG_DIR=/opt/immich/config
+ENV_FILE="$CONFIG_DIR/immich.env"
+PG_VERSION=17
+PG_CLUSTER=main
+PG_CONF_DIR="/etc/postgresql/$PG_VERSION/$PG_CLUSTER/conf.d"
+VCHORD_CONF="$PG_CONF_DIR/immich-vchord.conf"
+# psql and the other client tools go through Debian's pg_wrapper, which otherwise picks the
+# cluster on port 5432: after a dist-upgrade from Debian 12 that is still PostgreSQL 15.
+PGCLUSTER="$PG_VERSION/$PG_CLUSTER"
+export PGCLUSTER
+
+log() {
+    printf 'immich-postgresql-setup: %s\n' "$*"
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+# Require the standard Debian PostgreSQL 17 main cluster.
+if ! /usr/bin/pg_lsclusters --no-header |
+    awk -v version="$PG_VERSION" -v cluster="$PG_CLUSTER" \
+        '$1 == version && $2 == cluster { found=1 } END { exit !found }'
+then
+    die "PostgreSQL $PG_VERSION/$PG_CLUSTER cluster not found."
+fi
+
+# Ensure the dedicated VectorChord configuration directory exists.
+install -d -o root -g postgres -m 0755 "$PG_CONF_DIR"
+
+# shared_preload_libraries: PostgreSQL uses the last setting it reads. Debian includes
+# conf.d/ near the end of postgresql.conf, so this drop-in overrides a value set in
+# postgresql.conf; postgresql.auto.conf (ALTER SYSTEM) is read after everything. The drop-in
+# therefore holds the union of every library listed anywhere, plus vchord, so that nothing
+# an administrator listed elsewhere is dropped. To remove a library, edit the drop-in.
+preload_in() {  # file -> the last value set in it, without quotes, comments or spaces
+    [ -f "$1" ] || return 0
+    sed -n 's/^[[:space:]]*shared_preload_libraries[[:space:]]*=\{0,1\}[[:space:]]*//p' "$1" |
+        tail -n 1 | sed -e 's/#.*//' -e "s/'//g" -e 's/"//g' | tr -d '[:space:]'
+}
+libraries=""
+add_libraries() {
+    for lib in $(printf '%s' "$1" | tr ',' ' '); do
+        case ",$libraries," in
+            *,"$lib",*) ;;
+            *) libraries=${libraries:+$libraries,}$lib ;;
+        esac
+    done
+}
+DATA_DIR=$(/usr/bin/pg_lsclusters --no-header |
+    awk -v version="$PG_VERSION" -v cluster="$PG_CLUSTER" '$1 == version && $2 == cluster { print $6 }')
+AUTO_CONF="$DATA_DIR/postgresql.auto.conf"
+PG_PORT=$(/usr/bin/pg_lsclusters --no-header |
+    awk -v version="$PG_VERSION" -v cluster="$PG_CLUSTER" '$1 == version && $2 == cluster { print $3 }')
+add_libraries "$(preload_in "/etc/postgresql/$PG_VERSION/$PG_CLUSTER/postgresql.conf")"
+for f in "$PG_CONF_DIR"/*.conf; do
+    [ "$f" = "$VCHORD_CONF" ] || add_libraries "$(preload_in "$f")"
+done
+add_libraries "$(preload_in "$VCHORD_CONF")"
+add_libraries "$(preload_in "$AUTO_CONF")"
+add_libraries vchord
+
+if [ "$(preload_in "$VCHORD_CONF")" != "$libraries" ]; then
+    log "Setting shared_preload_libraries = '$libraries' in $VCHORD_CONF."
+fi
+[ -f "$VCHORD_CONF" ] || : > "$VCHORD_CONF"
+/usr/bin/pg_conftool "$VCHORD_CONF" set shared_preload_libraries "$libraries"
+chown root:postgres "$VCHORD_CONF"
+chmod 0644 "$VCHORD_CONF"
+
+# A later setting without vchord would still win: say where, rather than restarting in vain.
+# Read after the drop-in: postgresql.conf lines below its include_dir = 'conf.d', conf.d
+# files sorting after the drop-in, and postgresql.auto.conf.
+# A setting counts when the line is there, even with an empty value ('' drops vchord too).
+override=""
+sets_preload() { [ -f "$1" ] && grep -q '^[[:space:]]*shared_preload_libraries' "$1"; }
+after_include=$(awk '
+    /^[[:space:]]*include_dir[[:space:]]*=?[[:space:]]*.conf\.d./ { seen = 1; next }
+    seen && /^[[:space:]]*shared_preload_libraries/ { line = $0 }
+    END { print line }' "/etc/postgresql/$PG_VERSION/$PG_CLUSTER/postgresql.conf")
+if [ -n "$after_include" ]; then
+    value=$(printf '%s\n' "$after_include" |
+        sed -e 's/^[^=]*=//' -e 's/^[[:space:]]*shared_preload_libraries[[:space:]]*//' -e 's/#.*//' -e "s/'//g" -e 's/"//g' |
+        tr -d '[:space:]')
+    case ",$value," in
+        *,vchord,*) ;;
+        *) override="/etc/postgresql/$PG_VERSION/$PG_CLUSTER/postgresql.conf (below include_dir = 'conf.d')" ;;
+    esac
+fi
+for f in "$PG_CONF_DIR"/*.conf; do
+    # include_dir reads files in C-locale name order; only those after the drop-in matter
+    [ "$f" != "$VCHORD_CONF" ] || continue
+    [ "$(printf '%s\n%s\n' "$f" "$VCHORD_CONF" | LC_ALL=C sort | tail -n 1)" = "$f" ] || continue
+    sets_preload "$f" || continue
+    value=$(preload_in "$f")
+    case ",$value," in *,vchord,*) ;; *) override="$f" ;; esac
+done
+if sets_preload "$AUTO_CONF"; then
+    auto=$(preload_in "$AUTO_CONF")
+    case ",$auto," in *,vchord,*) ;; *) override="$AUTO_CONF (ALTER SYSTEM)" ;; esac
+fi
+if [ -n "$override" ]; then
+    case $override in
+        *"(ALTER SYSTEM)") fix="run: ALTER SYSTEM SET shared_preload_libraries = '$libraries'" ;;
+        *) fix="set shared_preload_libraries = '$libraries' there, or remove that line" ;;
+    esac
+    die "shared_preload_libraries is set without vchord in $override, which PostgreSQL reads after $VCHORD_CONF; $fix, then finish the installation with: sudo dpkg --configure -a"
+fi
+
+loaded() {
+    runtime=$(/usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -tAc \
+        'SHOW shared_preload_libraries' postgres 2>/dev/null || true)
+    case ",$(printf '%s' "$runtime" | tr -d '[:space:]')," in *,vchord,*) return 0 ;; esac
+    return 1
+}
+if loaded; then
+    log "VectorChord is already loaded."
+else
+    cluster_status=$(/usr/bin/pg_lsclusters --no-header |
+        awk -v version="$PG_VERSION" -v cluster="$PG_CLUSTER" '$1 == version && $2 == cluster { print $4 }')
+    if [ "$cluster_status" = "online" ]; then
+        log "Restarting PostgreSQL $PG_VERSION/$PG_CLUSTER to load VectorChord."
+        /usr/bin/pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" restart
+    else
+        log "Starting PostgreSQL $PG_VERSION/$PG_CLUSTER to load VectorChord."
+        /usr/bin/pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" start
+    fi
+    loaded || die "PostgreSQL still does not preload vchord (shared_preload_libraries = '$runtime')."
+fi
+
+# Require PostgreSQL to accept local connections.
+if ! /usr/sbin/runuser -u postgres -- \
+    /usr/bin/psql -X -q -tAc 'SELECT 1' postgres >/dev/null
+then
+    die "Cannot connect to PostgreSQL as the postgres OS user."
+fi
+
+# Check whether the Immich role already exists.
+role_exists=$(
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/psql -X -q -tAc \
+        "SELECT 1 FROM pg_roles WHERE rolname = 'immich'" postgres
+)
+
+# Do not generate new credentials if an existing role has no config file.
+if [ ! -f "$ENV_FILE" ] && [ "$role_exists" = "1" ]; then
+    die "Role immich already exists, but $ENV_FILE is missing. Restore its credentials before continuing."
+fi
+
+# Create initial configuration only on first installation.
+if [ ! -f "$ENV_FILE" ]; then
+    password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+
+    umask 077
+    temporary=$(mktemp "$CONFIG_DIR/immich.env.XXXXXX")
+
+    cat > "$temporary" <<EOFENV
+DB_HOSTNAME=127.0.0.1
+DB_PORT=$PG_PORT
+DB_USERNAME=immich
+DB_DATABASE_NAME=immich
+DB_PASSWORD=$password
+DB_VECTOR_EXTENSION=vectorchord
+
+REDIS_HOSTNAME=127.0.0.1
+REDIS_PORT=6379
+REDIS_DBINDEX=0
+
+IMMICH_MEDIA_LOCATION=/data/immich
+EOFENV
+
+    chown root:immich "$temporary"
+    chmod 0640 "$temporary"
+    mv "$temporary" "$ENV_FILE"
+
+    log "Created initial Immich environment configuration."
+fi
+
+# Enforce expected access permissions without replacing user settings.
+chown root:immich "$ENV_FILE"
+chmod 0640 "$ENV_FILE"
+
+# Read the database password without sourcing the environment file.
+password=$(sed -n 's/^DB_PASSWORD=//p' "$ENV_FILE")
+
+[ -n "$password" ] ||
+    die "DB_PASSWORD is missing or empty in $ENV_FILE."
+
+# Generated passwords are hexadecimal and safe in SQL literals.
+case "$password" in
+    *[!0123456789abcdef]*)
+        die "DB_PASSWORD must contain only lowercase hexadecimal characters."
+        ;;
+esac
+
+# Create the application role if absent.
+if [ "$role_exists" != "1" ]; then
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/psql -X -v ON_ERROR_STOP=1 postgres \
+        -c "SET password_encryption = 'scram-sha-256'; CREATE ROLE immich LOGIN PASSWORD '$password';"
+
+    log "Created PostgreSQL role immich."
+else
+    log "PostgreSQL role immich already exists; preserving its password."
+fi
+
+# Check whether the Immich database already exists and who owns it.
+database_owner=$(
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/psql -X -q -tAc \
+        "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'immich'" postgres
+)
+
+if [ -z "$database_owner" ]; then
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/createdb --owner=immich immich
+
+    log "Created PostgreSQL database immich."
+elif [ "$database_owner" != "immich" ]; then
+    die "Database immich exists but is owned by '$database_owner', not 'immich'."
+else
+    log "PostgreSQL database immich already exists and has the correct owner."
+fi
+
+# Install VectorChord; CASCADE also installs its required pgvector extension.
+extension_exists=$(
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/psql -X -q -tAc \
+        "SELECT 1 FROM pg_extension WHERE extname = 'vchord'" immich
+)
+
+if [ "$extension_exists" != "1" ]; then
+    /usr/sbin/runuser -u postgres -- \
+        /usr/bin/psql -X -v ON_ERROR_STOP=1 immich \
+        -c 'CREATE EXTENSION vchord CASCADE;'
+
+    log "Installed VectorChord and its required extensions."
+else
+    log "VectorChord extension is already installed."
+fi
+
+# The extensions Immich's schema declares. Its migrations create them too, but several
+# (e.g. earthdistance) are not trusted extensions, so the unprivileged immich role cannot.
+# The build fills this list in from the release's own @Extensions([...]) declaration
+# (server/src/schema/index.ts), so a release that adds one needs no change here.
+IMMICH_EXTENSIONS="@DB_EXTENSIONS@"
+for ext in $IMMICH_EXTENSIONS; do
+    # client_min_messages: no "already exists, skipping" notice on every configure.
+    /usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -v ON_ERROR_STOP=1 immich \
+        -c 'SET client_min_messages = warning' -c "CREATE EXTENSION IF NOT EXISTS \"$ext\";"
+done
+
+log "Ensured the extensions Immich's schema declares: $IMMICH_EXTENSIONS."
+
+# Configure VectorChord's database-level search setting.
+/usr/sbin/runuser -u postgres -- \
+    /usr/bin/psql -X -q -v ON_ERROR_STOP=1 immich \
+    -c 'ALTER DATABASE immich SET vchordrq.probes = 1;'
+
+log "PostgreSQL provisioning completed."

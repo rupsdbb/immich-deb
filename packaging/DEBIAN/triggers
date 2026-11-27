@@ -1,0 +1,3 @@
+# Extension packages (postgresql-17-vchord, postgresql-17-pgvector) changed files:
+# postinst "triggered" runs /usr/lib/immich/db-extensions.
+interest-noawait /usr/share/postgresql/17/extension

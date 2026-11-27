@@ -1,0 +1,120 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Bring Immich's PostgreSQL extensions (vector, vchord) up to the versions the installed
+# packages provide. Called by the immich package's postinst: on configure (before Immich
+# starts) and when a dpkg trigger reports that another package (postgresql-17-vchord,
+# postgresql-17-pgvector, ...) changed files in the PostgreSQL extension directory.
+# It can also be run by hand as root.
+#
+# Why: Immich itself tries "ALTER EXTENSION ... UPDATE" when it finds a newer extension, but
+# its database role may not do that, and it then refuses to start. vchord is preloaded, so
+# the new library is only used after PostgreSQL restarts. This must not run from
+# immich.service itself: immich.service requires PostgreSQL, so restarting PostgreSQL from
+# inside its start would stop Immich and kill this script half-way.
+set -eu
+
+PG_VERSION=17
+PG_CLUSTER=main
+DB=immich
+
+@DUMP_FUNCTIONS@
+
+log() { printf 'immich-db-extensions: %s\n' "$*"; }
+q() { runuser -u postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 "$@"; }
+pg_up() { q -c "SELECT 1" postgres >/dev/null 2>&1; }
+systemd() { [ -d /run/systemd/system ]; }
+
+pg_up || { log "PostgreSQL $PG_VERSION/$PG_CLUSTER is not running; nothing checked"; exit 0; }
+[ "$(q -c "SELECT 1 FROM pg_database WHERE datname = '$DB'" postgres)" = 1 ] || exit 0
+
+pending=$(q -c "SELECT name || ' ' || installed_version || ' -> ' || default_version
+                FROM pg_available_extensions
+                WHERE name IN ('vector', 'vchord') AND installed_version IS NOT NULL
+                  AND installed_version <> default_version
+                ORDER BY name = 'vchord'" "$DB")
+[ -n "$pending" ] || exit 0
+printf '%s\n' "$pending" | while IFS= read -r line; do log "update pending: $line"; done
+
+# An extension update can rewrite its objects (VectorChord rebuilds index structures), so
+# dump the database first, like the package's preinst does before an Immich upgrade: same
+# directory and IMMICH_SKIP_PREUPGRADE_BACKUP / IMMICH_PREUPGRADE_KEEP settings, but kept
+# apart in the rotation (the newest N of each kind).
+media=$(immich_media)
+DUMP_DIR=$media/backups/pre-upgrade
+if [ "${IMMICH_SKIP_PREUPGRADE_BACKUP:-}" = 1 ]; then
+    log "skipping the database dump (IMMICH_SKIP_PREUPGRADE_BACKUP=1)"
+else
+    if ! media_ready "$media"; then
+        media_not_ready_message "$media"
+        log "extensions not updated; run /usr/lib/immich/db-extensions once the media directory is back"
+        exit 1
+    fi
+    # backups/ owned like Immich's own folders: a root-owned one would keep Immich from
+    # writing its .immich marker there and stop it from starting.
+    [ -d "$media/backups" ] || install -d -o immich -g immich -m 0750 "$media/backups"
+    install -d -o root -g root -m 0700 "$DUMP_DIR"
+    what=$(printf '%s\n' "$pending" | awk '{ printf "%s%s-%s-to-%s", (NR > 1 ? "_" : ""), $1, $2, $4 }')
+    file="$DUMP_DIR/immich-extensions-$what-$(date +%Y%m%d-%H%M%S).dump"
+    log "dumping database $DB to $file"
+    if ! runuser -u postgres -- pg_dump -Fc -d "$DB" > "$file.part"; then
+        rm -f "$file.part"
+        log "database dump failed; extensions not updated (IMMICH_SKIP_PREUPGRADE_BACKUP=1 skips the dump)"
+        exit 1
+    fi
+    chmod 0600 "$file.part"
+    mv "$file.part" "$file"
+    keep=${IMMICH_PREUPGRADE_KEEP:-5}
+    case $keep in ''|*[!0-9]*) keep=0 ;; esac
+    [ "$keep" -ge 1 ] || keep=5
+    ls -1t "$DUMP_DIR"/immich-extensions-*.dump 2>/dev/null | tail -n +"$((keep + 1))" | while read -r old; do
+        rm -f "$old"
+    done
+fi
+
+# Immich must stay down until the extensions are updated: immich.service is wanted by
+# PostgreSQL, so the restart below would otherwise start it again at once. A runtime mask
+# prevents that. If the package's preinst already masked it (Immich being upgraded), that
+# mask is left for postinst to lift.
+immich_was_active=0 we_masked=0
+if systemd; then
+    if [ "$(systemctl is-enabled immich.service 2>/dev/null || true)" != masked-runtime ]; then
+        systemctl mask --runtime immich.service >/dev/null 2>&1 && we_masked=1
+    fi
+    if systemctl is-active --quiet immich.service; then
+        immich_was_active=1
+        log "stopping Immich"
+        systemctl stop immich.service
+    fi
+    rc=0
+    # On any exit, lift our own mask and start Immich again if it was running (after a
+    # failure it then reports what is wrong with the database instead of staying stopped).
+    trap 'rc=$?
+          if [ "$we_masked" = 1 ]; then systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
+              systemctl reset-failed immich.service >/dev/null 2>&1 || true; fi
+          if [ "$immich_was_active" = 1 ]; then
+              [ "$rc" -eq 0 ] || log "failed; starting Immich again"
+              [ "$rc" -ne 0 ] || log "starting Immich (it re-indexes vectors itself if needed)"
+              systemctl start immich.service || true
+          fi' EXIT
+fi
+
+log "restarting PostgreSQL $PG_VERSION/$PG_CLUSTER to load the updated extension libraries"
+if systemd; then
+    systemctl restart "postgresql@$PG_VERSION-$PG_CLUSTER.service"
+else
+    pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" restart
+fi
+i=0
+until pg_up; do
+    i=$((i + 1)); [ "$i" -lt 60 ] || { log "PostgreSQL did not come back"; exit 1; }
+    sleep 1
+done
+
+# vector first: vchord depends on it.
+for ext in vector vchord; do
+    if [ -n "$(q -c "SELECT 1 FROM pg_available_extensions WHERE name = '$ext'
+                     AND installed_version IS NOT NULL AND installed_version <> default_version" "$DB")" ]; then
+        q -c "ALTER EXTENSION $ext UPDATE" "$DB"
+        log "updated $ext to $(q -c "SELECT extversion FROM pg_extension WHERE extname = '$ext'" "$DB")"
+    fi
+done

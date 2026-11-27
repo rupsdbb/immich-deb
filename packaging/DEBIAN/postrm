@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+        fi
+        ;;
+
+    purge)
+        deb-systemd-helper purge immich.service >/dev/null || true
+        # Package state only (the deferred pre-upgrade dump marker); no user data lives here.
+        rm -rf /var/lib/immich
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+        fi
+        ;;
+esac
+
+exit 0

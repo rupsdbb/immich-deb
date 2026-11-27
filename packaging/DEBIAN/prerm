@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+case "$1" in
+    upgrade)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop immich.service >/dev/null || true
+        fi
+        ;;
+
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop immich.service >/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0

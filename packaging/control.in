@@ -1,0 +1,18 @@
+Package: immich
+Version: @DEB_VERSION@
+Section: web
+Priority: optional
+Architecture: @DEB_ARCH@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Recommends: pigz
+Maintainer: @MAINTAINER@
+Homepage: https://immich.app
+Description: Self-hosted photo and video management server
+ Immich server packaged for native installation on Debian 13.
+ .
+ Bundles Node.js, Jellyfin FFmpeg, a libvips image stack
+@IF_FUTO@
+ and restic (FUTO Backups)
+@ENDIF_FUTO@
+ under /opt/immich; uses Debian's PostgreSQL 17 (VectorChord) and Valkey.

@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+case "$1" in
+    configure)
+        if ! getent passwd immich >/dev/null 2>&1; then
+            adduser \
+                --system \
+                --group \
+                --home /nonexistent \
+                --no-create-home \
+                --disabled-login \
+                --disabled-password \
+                immich
+        fi
+
+        install -d -o root -g immich -m 0750 /opt/immich/config
+        install -d -o immich -g immich -m 0750 /opt/immich/logs
+        # The media directory is created on first installation only ($2 is empty): an
+        # existing one (a mount, a symlink, permissions the administrator chose) is never
+        # changed, and a missing one later is a disk that is not mounted, which must not be
+        # replaced by an empty directory on the root filesystem.
+        # Immich's media directory: IMMICH_MEDIA_LOCATION in immich.env (default /data/immich).
+        media=$(sed -n 's/^IMMICH_MEDIA_LOCATION=//p' /opt/immich/config/immich.env 2>/dev/null | tail -n 1 |
+            sed -e "s/^[\"']//" -e "s/[\"']\$//")
+        case $media in /*) ;; *) media=/data/immich ;; esac
+        if [ ! -e "$media" ]; then
+            if [ -z "$2" ]; then
+                install -d -o immich -g immich -m 0750 "$media"
+            else
+                echo "immich: warning: the media directory $media (IMMICH_MEDIA_LOCATION) is missing; is its disk mounted?" >&2
+            fi
+        elif ! runuser -u immich -- test -w "$media"; then
+            echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
+        fi
+
+        /usr/lib/immich/postgresql-setup
+        # What preinst deferred because PostgreSQL was not running (downgrade check and
+        # pre-upgrade dump). It must be done before Immich starts and migrates the database:
+        # if it fails, stop here (Immich stays runtime-masked, the marker stays).
+        if [ -f /var/lib/immich/pending-dump ]; then
+            if ! /usr/lib/immich/pre-upgrade-dump "$(cat /var/lib/immich/pending-dump)"; then
+                echo "immich: Immich stays stopped until this is fixed (see above); then run: sudo dpkg --configure -a" >&2
+                exit 1
+            fi
+            rm -f /var/lib/immich/pending-dump
+        fi
+        # Extensions updated by their own packages since the last configure (Immich is
+        # still stopped here during an upgrade).
+        /usr/lib/immich/db-extensions
+
+        # preinst masked it (see there). Lift that first: enabling a masked unit fails (on a
+        # first installation it would then stay disabled for good), and a start attempt
+        # while masked leaves it "failed", which counts against its start limit.
+        if [ -d /run/systemd/system ]; then
+            systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
+            systemctl reset-failed immich.service >/dev/null 2>&1 || true
+        fi
+
+        # Enable on first installation only; afterwards respect `systemctl disable`
+        # (same logic as debhelper's dh_installsystemd snippet).
+        deb-systemd-helper unmask immich.service >/dev/null || true
+        if deb-systemd-helper --quiet was-enabled immich.service; then
+            deb-systemd-helper enable immich.service >/dev/null || true
+        else
+            deb-systemd-helper update-state immich.service >/dev/null || true
+        fi
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+
+            # Start it if enabled: restarts it after prerm stopped it for an upgrade,
+            # covers reinstalling after `apt remove`, and is a no-op when it is
+            # already running or the administrator has disabled it.
+            deb-systemd-invoke start immich.service >/dev/null || true
+        fi
+
+        # Left behind by the prerm of early package versions (no longer used).
+        rm -f /run/immich-service-was-active
+
+        # One-time package defaults (OCR off); never fails the installation.
+        /usr/lib/immich/apply-defaults || true
+        ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure)
+        # An upgrade or removal was refused or failed after prerm had stopped Immich (e.g.
+        # the new package's preinst refused a downgrade, or could not dump the database).
+        # This version stays installed: start it again if it is enabled. Not while a
+        # deferred pre-upgrade dump for this version is still pending (the database still
+        # has an older release's schema and has not been dumped). A marker naming this
+        # release itself was only written by the failed attempt: the database is untouched.
+        pending=$(cat /var/lib/immich/pending-dump 2>/dev/null || true)
+        installed=$(dpkg-query -W -f='${Version}' immich 2>/dev/null || true)
+        if [ -n "$pending" ] && [ "${pending%-*}" = "${installed%-*}" ]; then
+            rm -f /var/lib/immich/pending-dump
+            pending=""
+        fi
+        if [ -n "$pending" ]; then
+            echo "immich: Immich stays stopped: this version's database dump is still pending; run: sudo dpkg --configure -a" >&2
+        elif [ -d /run/systemd/system ]; then
+            systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
+            systemctl reset-failed immich.service >/dev/null 2>&1 || true
+            deb-systemd-invoke start immich.service >/dev/null || true
+        fi
+        ;;
+
+    triggered)
+        # Another package (postgresql-17-vchord, postgresql-17-pgvector, ...) changed files
+        # in the PostgreSQL extension directory: update the extensions in Immich's database
+        # (stops and restarts Immich around it if an update is pending).
+        /usr/lib/immich/db-extensions
+        ;;
+esac
+
+exit 0

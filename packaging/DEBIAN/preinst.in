@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs before the new version is unpacked (the old version's prerm has already stopped
+# immich.service). On every installation over an existing database (an upgrade, an
+# installation over a removed or purged older version: both keep the database):
+#   1. refuse to install an older Immich release: Immich cannot run on a database that a
+#      newer release has migrated (restore a pre-upgrade dump instead, see README.Debian);
+#   2. if the upstream release changes, dump the database, so the schema migrations the new
+#      release runs on its first start can be undone. Revision-only upgrades and reinstalls
+#      run the same Immich code (no migrations), so they take no dump and do not push the
+#      useful dumps out of the kept set. If PostgreSQL is not running (its own package is
+#      being upgraded in the same apt run), this is deferred to this package's postinst
+#      (/usr/lib/immich/pre-upgrade-dump), which runs after PostgreSQL is configured and
+#      before Immich starts; the marker /var/lib/immich/pending-dump records the release
+#      whose schema the database has until that dump is taken;
+#   3. runtime-mask immich.service until postinst has finished, so that PostgreSQL or Valkey
+#      starting in between (immich.service is wanted by both) cannot start the new release
+#      before its dump and database preparation.
+# Overrides (environment of the apt/dpkg command): IMMICH_ALLOW_DOWNGRADE=1,
+# IMMICH_SKIP_PREUPGRADE_BACKUP=1, IMMICH_PREUPGRADE_KEEP=<n> (default 5).
+set -e
+
+NEW_VERSION="@DEB_VERSION@"
+PENDING=/var/lib/immich/pending-dump
+
+@DUMP_FUNCTIONS@
+
+case "$1" in
+    upgrade|install)
+        old_version=${2:-}
+        # The release whose schema the database has: the installed version's, unless an
+        # earlier upgrade never took its deferred dump (its postinst did not finish): the
+        # database then still has the schema of the release recorded in the marker. With
+        # no installed version (first installation, or after a purge) the database is asked.
+        if [ -f "$PENDING" ]; then
+            schema=$(cat "$PENDING")
+        else
+            schema=${old_version:-unknown}
+        fi
+
+        if ! pg_running; then
+            # PostgreSQL is being upgraded in the same apt run (or, on installation, is not
+            # configured yet). Refuse a downgrade now if the versions show one; everything
+            # else is done by postinst once PostgreSQL runs, before Immich starts.
+            if downgrade_refused "$schema" "$NEW_VERSION"; then exit 1; fi
+            install -d -m 0755 "$(dirname "$PENDING")"
+            printf '%s\n' "$schema" > "$PENDING"
+            if [ -n "$old_version" ] && [ "${schema%-*}" != "${NEW_VERSION%-*}" ]; then
+                echo "immich: PostgreSQL is not running (being upgraded in the same run?); the database" >&2
+                echo "  will be dumped when the package is configured, before Immich ${NEW_VERSION%-*} starts" >&2
+            fi
+            mask_immich; exit 0
+        fi
+
+        rc=0; guard_database "$schema" "$NEW_VERSION" || rc=$?
+        case $rc in
+            0) ;;
+            2) exit 1 ;;   # downgrade refused (explained above)
+            *) echo "immich: database dump failed; upgrade aborted (set IMMICH_SKIP_PREUPGRADE_BACKUP=1 to skip)" >&2
+               exit 1 ;;
+        esac
+        rm -f "$PENDING"
+        mask_immich
+        ;;
+esac
+
+exit 0

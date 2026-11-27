@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Finish what preinst had to defer because PostgreSQL was not running (its own package was
+# being upgraded in the same apt run): refuse a database migrated by a newer Immich release,
+# and dump the database before a different release migrates it. Called by postinst configure
+# after postgresql-setup has started PostgreSQL and before Immich starts:
+#
+#   /usr/lib/immich/pre-upgrade-dump <schema-version|unknown> [<new-version>]
+#
+# <schema-version> is the release whose schema the database has ("unknown": ask the
+# database). Same file names, settings (IMMICH_ALLOW_DOWNGRADE, IMMICH_SKIP_PREUPGRADE_BACKUP,
+# IMMICH_PREUPGRADE_KEEP) and rotation as preinst. Exits non-zero if the database must not be
+# used (2: newer release's database, 1: dump failed), so the configuration stops and Immich
+# stays stopped (runtime-masked) instead of migrating an undumped database.
+set -eu
+
+@DUMP_FUNCTIONS@
+
+[ $# -ge 1 ] || { echo "usage: $0 <schema-version|unknown> [<new-version>]" >&2; exit 2; }
+schema=$1
+new=${2:-$(dpkg-query -W -f='${Version}' immich)}
+pg_running || { echo "immich: PostgreSQL is not running; the database cannot be checked or dumped" >&2; exit 1; }
+rc=0; guard_database "$schema" "$new" || rc=$?
+case $rc in
+    0) exit 0 ;;
+    2) exit 2 ;;
+    *) echo "immich: the deferred database dump failed" >&2; exit 1 ;;
+esac

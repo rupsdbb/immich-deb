@@ -1,0 +1,60 @@
+# Every override below is limited to the bundled application under /opt/immich ("[opt/immich/*]"),
+# so the same finding in the files this kit writes itself (/usr/lib/immich, /usr/share) still fails
+# the build.
+
+# Private add-on package: the whole self-contained application lives under /opt/immich by design.
+immich: dir-or-file-in-opt *[opt/immich/*]
+
+# pnpm's content-addressed store deduplicates identical files with hardlinks; dpkg handles them.
+immich: package-contains-hardlink *[opt/immich/*]
+
+# Node.js, Jellyfin FFmpeg and sharp's libvips are bundled on purpose, statically including
+# zlib/freetype/libxml2/etc.; see /usr/share/doc/immich/copyright.
+immich: embedded-library *[opt/immich/*]
+immich: embedded-javascript-library *[opt/immich/*]
+
+# Upstream binaries (official Node.js build, restic-proxy, npm prebuilds) are shipped as released.
+immich: unstripped-binary-or-object *[opt/immich/*]
+immich: hardening-no-pie *[opt/immich/*]
+# restic, restic-proxy (Go) and esbuild are statically linked upstream releases.
+immich: statically-linked-binary *[opt/immich/*]
+
+# Node scripts run with the bundled interpreter in /opt/immich/runtime/node (PATH set by
+# immich.service), not the Debian nodejs package.
+immich: missing-dep-for-interpreter *[opt/immich/*]
+# node-gyp's gyp helpers: build tooling only, never executed at runtime.
+immich: python3-script-but-no-python3-dep *[opt/immich/*]
+# Library modules with a #! line that are loaded via require(), not executed.
+immich: script-not-executable *[opt/immich/*]
+# Windows PowerShell shims shipped inside upstream npm/corepack.
+immich: unusual-interpreter *[opt/immich/*]
+# exiftool-vendored's upstream scripts use "#!/usr/bin/env perl"; perl is a dependency.
+immich: incorrect-path-for-interpreter *[opt/immich/*]
+
+# Inert upstream metadata files inside bundled npm packages, kept unmodified.
+immich: package-contains-eslint-config-file *[opt/immich/*]
+immich: package-contains-npm-ignore-file *[opt/immich/*]
+immich: package-contains-vcs-control-file *[opt/immich/*]
+# HTML API docs shipped inside fluent-ffmpeg; never served or opened by Immich.
+immich: privacy-breach-generic *[opt/immich/*]
+
+# The private image stack in /opt/immich/runtime/vips is found via RUNPATH, so it never
+# needs LD_LIBRARY_PATH and never replaces the system's libjpeg/libvips for other programs.
+immich: custom-library-search-path *[opt/immich/*]
+# Trivial ImageMagick coder modules (dot, matte, ora, pattern, plasma) call no libc functions.
+immich: library-not-linked-against-libc [opt/immich/runtime/vips/lib/ImageMagick-*/modules-*/coders/*]
+
+# Private package, not uploaded to Debian; there is no ITP bug.
+immich: initial-upload-closes-no-bugs
+
+# The package's own service: runtime mask/unmask and reset-failed of immich.service during
+# upgrades (preinst, postinst; see README.Debian "Upgrades and rollback"). deb-systemd-helper and
+# deb-systemd-invoke have no runtime mask, unmask or reset-failed; starting and stopping still
+# go through deb-systemd-invoke.
+immich: maintainer-script-calls-systemctl [preinst:*]
+immich: maintainer-script-calls-systemctl [postinst:*]
+# Wanted by PostgreSQL and Valkey on purpose: immich.service requires both, so it stops with
+# them, and this makes an enabled Immich start again with them (a drop-in making them Want it
+# would also start a disabled Immich).
+immich: systemd-service-file-refers-to-unusual-wantedby-target postgresql@17-main.service [usr/lib/systemd/system/immich.service]
+immich: systemd-service-file-refers-to-unusual-wantedby-target valkey-server.service [usr/lib/systemd/system/immich.service]

@@ -1,0 +1,43 @@
+[Unit]
+Description=Immich Photo and Video Management Server
+Requires=postgresql@17-main.service valkey-server.service
+After=network.target postgresql@17-main.service valkey-server.service
+# A persistent failure (e.g. a database problem) stops after 10 attempts in 10 minutes and
+# shows as failed, instead of restarting every 5 seconds forever. Once the cause is fixed:
+# systemctl reset-failed immich && systemctl start immich
+StartLimitIntervalSec=10min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=immich
+Group=immich
+WorkingDirectory=/opt/immich/app/server
+
+Environment=NODE_ENV=production
+Environment=IMMICH_BUILD_DATA=/opt/immich/build
+Environment=IMMICH_SOURCE_REF=v@IMMICH_VERSION@
+Environment=IMMICH_SOURCE_COMMIT=@IMMICH_COMMIT@
+Environment=PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/opt/immich/runtime/restic/bin:/usr/bin:/bin
+# Machine learning (faces, smart search, OCR) is off by default: the ML service is not
+# part of this package. Override in immich.env or in Administration -> Settings.
+Environment=IMMICH_MACHINE_LEARNING_ENABLED=false
+# Same default as the package's scripts (immich.env sets it; this only matters if removed there).
+Environment=IMMICH_MEDIA_LOCATION=/data/immich
+EnvironmentFile=-/opt/immich/config/immich.env
+
+ExecStart=/opt/immich/app/server/bin/start.sh
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0027
+
+[Install]
+# Requires= above stops Immich when PostgreSQL or Valkey stops, but nothing would start it
+# again: PostgreSQL's package upgrade (and unattended security updates) stop and later start
+# the cluster as two steps. Being wanted by both brings an enabled Immich back whenever they
+# start. While the immich package itself is being upgraded, or after restore-dump, Immich is
+# runtime-masked (systemctl mask --runtime) so that such a start cannot run a new release on
+# an undumped or restored database.
+WantedBy=multi-user.target postgresql@17-main.service valkey-server.service

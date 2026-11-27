@@ -1,0 +1,304 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Immich
+Upstream-Contact: https://github.com/immich-app/immich
+Source: https://github.com/immich-app/immich/tree/v@IMMICH_VERSION@
+Comment:
+ Private, non-commercial binary package of Immich v@IMMICH_VERSION@
+ (commit @IMMICH_COMMIT@) with bundled runtimes.
+ It is not part of Debian.
+ .
+ Third-party license and notice files are kept in place inside the
+ bundled component directories. This file summarises the main components.
+ It does not relicense anything. Where this file and an upstream license
+ file disagree, the upstream file is authoritative.
+ .
+ Per-package licences of the bundled JavaScript dependencies are listed in
+ /usr/share/doc/immich/third-party-js-licenses.tsv, which is generated at
+ build time from each package's own package.json.
+ .
+ Some bundled components restrict redistribution: see their Files
+ paragraphs below and /usr/share/doc/immich/README.Debian.
+
+Files: opt/immich/app/*
+Copyright: Immich contributors (the upstream LICENSE file contains no
+ separate copyright statement)
+License: AGPL-3
+Comment: server/package.json at v@IMMICH_VERSION@ declares "GNU Affero General Public
+ License version 3". No "or any later version" grant was found.
+
+Files: opt/immich/app/*/node_modules/*
+Copyright: The respective authors of each bundled package; see the
+ package's own license file and package.json.
+License: bundled-npm
+
+Files: opt/immich/runtime/node/*
+Copyright: Node.js contributors
+ Joyent, Inc. and other Node contributors
+ Third-party contributors listed in opt/immich/runtime/node/LICENSE
+License: Expat and bundled-node
+Comment: Node.js @NODE_VERSION@. Node.js itself is MIT (Expat) licensed. The
+ distribution includes third-party components under other licences, which
+ are listed with their texts in opt/immich/runtime/node/LICENSE.
+
+Files: opt/immich/runtime/node/lib/node_modules/corepack/*
+Copyright: Corepack contributors; see LICENSE.md in that directory
+License: Expat
+
+Files: opt/immich/runtime/node/lib/node_modules/npm/*
+Copyright: npm, Inc. and Contributors
+License: Artistic-2.0 and bundled-npm
+Comment: npm @NPM_VERSION@. npm's own code is under the Artistic License 2.0. Its
+ bundled dependencies keep their own licences inside
+ opt/immich/runtime/node/lib/node_modules/npm/node_modules.
+
+Files: opt/immich/runtime/ffmpeg/*
+Copyright: FFmpeg developers
+ Jellyfin contributors (jellyfin-ffmpeg packaging and patches)
+ Fraunhofer-Gesellschaft zur Förderung der angewandten Forschung e.V. (FDK AAC)
+ Authors of the other statically linked libraries
+License: GPL-3+ and FDK-AAC
+Comment: Jellyfin FFmpeg @FFMPEG_VERSION@ portable Linux GPL build (@DEB_ARCH@). Source:
+ https://github.com/jellyfin/jellyfin-ffmpeg at tag v@FFMPEG_VERSION@, commit
+ @FFMPEG_COMMIT@. Release archive SHA-256:
+ @FFMPEG_SHA256@
+ .
+ Configured with --enable-gpl --enable-version3. "ffmpeg -L" reports GPL
+ version 3 or later. FFmpeg's licence texts are in
+ /usr/share/doc/immich/ffmpeg/.
+ .
+ The binary statically includes libfdk-aac from fdk-aac-stripped
+ (https://gitlab.freedesktop.org/wtaymans/fdk-aac-stripped, commit
+ @FDK_COMMIT@). Its licence is in
+ /usr/share/doc/immich/fdk-aac-stripped/NOTICE. Upstream FFmpeg classes
+ libfdk_aac as "nonfree", which means it cannot be combined with --enable-gpl.
+ Jellyfin removes that restriction with
+ debian/patches/0029-remove-fdk-aac-from-nonfree.patch. The GPL text reported
+ by "ffmpeg -L" therefore does not settle whether the combined binary may be
+ redistributed. See README.Debian.
+ .
+ Other statically linked libraries (x264, x265, libvpx, dav1d, SVT-AV1 and
+ others) are under their own GPL-compatible licences. The corresponding
+ source is available from the Jellyfin source tree at the commit above,
+ which pins every dependency in builder/scripts.d/.
+
+@IF_FUTO@
+Files: opt/immich/runtime/restic/bin/restic
+Copyright: 2014, Alexander Neumann <alexander@bumpern.de>
+License: BSD-2-clause
+Comment: restic @RESTIC_VERSION@ from https://github.com/futo-org/restic
+
+Files: opt/immich/runtime/restic/bin/restic-proxy
+Copyright: FUTO Holdings, Inc.
+License: Source-First-1.1
+Comment: restic-proxy @RESTIC_PROXY_VERSION@ from https://github.com/futo-org/backups
+ (container @RESTIC_PROXY_IMAGE@, as referenced by
+ the Immich v@IMMICH_VERSION@ Dockerfile). Use is limited to non-commercial purposes,
+ and any redistribution must be free of charge.
+
+@ENDIF_FUTO@
+Files: opt/immich/runtime/vips/*
+Copyright: libvips: John Cupitt and other contributors
+ libheif: Dirk Farin, struktur AG and contributors
+ libjxl, jpegli: the JPEG XL Project Authors
+ LibRaw: LibRaw LLC and contributors
+ ImageMagick: ImageMagick Studio LLC
+License: LGPL-2+ and LGPL-3+ and (LGPL-2.1 or CDDL-1.0) and BSD-3-clause and ImageMagick
+Comment: Image-processing stack, built from source to match Immich's
+ base-server-prod:@BASE_IMAGE_TAG@ image (immich-app/base-images commit
+ @BASE_IMAGES_REV@), with the same revisions,
+ build flags and libvips patch. The exact commits are listed in
+ /usr/share/doc/immich/image-stack/REVISIONS, next to each project's
+ licence texts. The source trees are kept in the build workspace.
+ .
+ libvips @LIBVIPS_VERSION@: LGPL-2+. libheif @LIBHEIF_VERSION@: LGPL-3+. libjxl @LIBJXL_VERSION@ and
+ jpegli: BSD-3-clause, plus Google's patent grant (PATENTS). LibRaw
+ @LIBRAW_VERSION@: LGPL-2.1 or CDDL-1.0, at the user's option. ImageMagick @IMAGEMAGICK_VERSION@:
+ ImageMagick License.
+ .
+ HEVC (iPhone HEIC) decoding goes through Debian's libde265, which is
+ linked dynamically. HEVC is covered by patents in some countries.
+
+Files: opt/immich/app/server/node_modules/.pnpm/sharp@*/node_modules/sharp/src/build/*
+Copyright: 2013 Lovell Fuller and others
+License: Apache-2.0
+Comment: sharp @SHARP_VERSION@'s native binding, compiled locally against the libvips
+ above (SHARP_FORCE_GLOBAL_LIBVIPS), as Immich's Docker build does.
+
+Files: opt/immich/build/geodata/cities500.txt
+ opt/immich/build/geodata/admin1CodesASCII.txt
+ opt/immich/build/geodata/admin2Codes.txt
+ opt/immich/build/geodata/countryInfo.txt
+Copyright: GeoNames (https://www.geonames.org/)
+License: CC-BY-4.0
+Comment: Downloaded from https://download.geonames.org/export/dump/, the same
+ source Immich's base-server-prod image uses. The download time is in
+ geodata-date.txt and the checksums are in SOURCE-SHA256SUMS.
+
+Files: opt/immich/build/geodata/ne_10m_admin_0_countries.geojson
+Copyright: Natural Earth (https://www.naturalearthdata.com/)
+License: public-domain
+Comment: natural-earth-vector @NATURAL_EARTH_VERSION@, geojson/ne_10m_admin_0_countries.geojson.
+
+@IF_NATIVE_CORE@
+Files: usr/share/doc/immich/native_core-NOTICES
+Copyright: The respective authors listed in the file
+License: Expat and BSD-3-clause
+Comment: Third-party Rust crate notices for Immich native/native_core,
+ copied unchanged from the Immich v@IMMICH_VERSION@ source tree.
+
+@ENDIF_NATIVE_CORE@
+Files: usr/lib/immich/* usr/lib/systemd/system/immich.service
+ usr/share/lintian/overrides/immich usr/share/doc/immich/README.Debian
+Copyright: @COPYRIGHT_YEARS@ @MAINTAINER@
+License: GPL-3+
+Comment: Packaging files generated by the immich-deb build kit.
+
+License: AGPL-3
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU Affero General Public License as published by
+ the Free Software Foundation, version 3.
+ .
+ The full text of the licence is in /opt/immich/app/LICENSE.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ On Debian systems, the full text of the GNU General Public License version
+ 3 is in /usr/share/common-licenses/GPL-3. A copy is also in
+ /usr/share/doc/immich/ffmpeg/COPYING.GPLv3.
+
+License: FDK-AAC
+ Software License for The Fraunhofer FDK AAC Codec Library for Android, as
+ applied to a "Third-Party Modified Version" (fdk-aac-stripped). It permits
+ redistribution without copyright licence fees, subject to notice
+ conditions, and grants no patent licence.
+ .
+ The full text is in /usr/share/doc/immich/fdk-aac-stripped/NOTICE.
+
+@IF_FUTO@
+License: Source-First-1.1
+ FUTO Source First License 1.1. It is a non-commercial licence that
+ forbids sublicensing and transfer, and allows redistribution only free of
+ charge for non-commercial purposes.
+ .
+ The full text is in /usr/share/doc/immich/LICENSE-FUTO-Source-First-1.1.
+ The licence requires that it accompany every copy.
+
+@ENDIF_FUTO@
+License: Expat
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+@IF_FUTO@
+License: BSD-2-clause
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+ .
+ * Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+ .
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ POSSIBILITY OF SUCH DAMAGE.
+ .
+ The restic copy is also in /usr/share/doc/immich/LICENSE-restic.
+
+@ENDIF_FUTO@
+License: LGPL-2+
+ GNU Lesser General Public License, version 2 or (at your option) any later
+ version. On Debian systems, see /usr/share/common-licenses/LGPL-2 and
+ /usr/share/doc/immich/image-stack/libvips/LICENSE.
+
+License: LGPL-3+
+ GNU Lesser General Public License, version 3 or (at your option) any later
+ version. On Debian systems, see /usr/share/common-licenses/LGPL-3 and
+ /usr/share/doc/immich/image-stack/libheif/COPYING.
+
+License: LGPL-2.1
+ GNU Lesser General Public License, version 2.1. On Debian systems, see
+ /usr/share/common-licenses/LGPL-2.1 and
+ /usr/share/doc/immich/image-stack/libraw/LICENSE.LGPL.
+
+License: CDDL-1.0
+ Common Development and Distribution License 1.0. The full text is in
+ /usr/share/doc/immich/image-stack/libraw/LICENSE.CDDL.
+
+License: ImageMagick
+ ImageMagick License. The full text is in
+ /usr/share/doc/immich/image-stack/imagemagick/LICENSE.
+
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
+
+License: CC-BY-4.0
+ Creative Commons Attribution 4.0 International. The licensed data may be
+ shared and adapted, including commercially, provided GeoNames is credited.
+ Full text: https://creativecommons.org/licenses/by/4.0/legalcode
+
+License: public-domain
+ Natural Earth states that all its data is in the public domain and may be
+ used for any purpose without permission
+ (https://www.naturalearthdata.com/about/terms-of-use/).
+
+License: BSD-3-clause
+ See the full texts in
+@IF_NATIVE_CORE@
+ /usr/share/doc/immich/native_core-NOTICES and
+@ENDIF_NATIVE_CORE@
+ /usr/share/doc/immich/image-stack/{libjxl,jpegli}/LICENSE.
+
+License: Artistic-2.0
+ The Artistic License 2.0. The full text is in
+ /opt/immich/runtime/node/lib/node_modules/npm/LICENSE.
+
+License: bundled-node
+ Node.js bundles third-party code under several licences (including BSD,
+ Apache-2.0, ISC, Zlib and others). Each component's licence text is
+ reproduced in /opt/immich/runtime/node/LICENSE.
+
+License: bundled-npm
+ Many independently licensed JavaScript packages. Most are MIT, ISC,
+ Apache-2.0, BSD-2-Clause or BSD-3-Clause. A few are under BlueOak-1.0.0,
+ 0BSD, CC0-1.0, Unlicense, WTFPL, Python-2.0, PSF-2.0, LGPL-3.0-or-later
+ or AGPL-3.0.
+@IF_FUTO@
+ @futo-org/backups-orchestrator-api is under the FUTO Source First
+ License 1.1.
+@ENDIF_FUTO@
+ .
+ Each package's licence is the one stated in its own package.json and
+ license file. Both are kept in place under node_modules. A per-package
+ list (name, version, declared licence, licence file) is in
+ /usr/share/doc/immich/third-party-js-licenses.tsv. This paragraph is a
+ summary and grants no licence of its own.

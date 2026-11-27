@@ -1,0 +1,9 @@
+imagemagick
+jpegli
+libheif
+libjxl
+libraw
+libvips
+jpegli-patches/jpegli-empty-dht-marker.patch
+jpegli-patches/jpegli-icc-warning.patch
+libvips-patches/0001-put-other-loaders-ahead-of-dcrawload.patch

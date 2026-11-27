@@ -1,0 +1,2 @@
+server: dependencies @immich/plugin-sdk workspace:*
+web: dependencies @immich/sdk workspace:*

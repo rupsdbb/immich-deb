@@ -1,0 +1,64 @@
+immich (@DEB_VERSION@) @DIST@; urgency=medium
+
+  * Initial private native Debian package of Immich v@IMMICH_VERSION@
+    (upstream commit @IMMICH_COMMIT@), without
+    Docker.
+  * Install the server and CLI under /opt/immich/app with pnpm-bundled
+    dependencies. Remove native prebuilds for other architectures.
+  * Bundle runtimes under /opt/immich/runtime: Node.js @NODE_VERSION@ and
+    Jellyfin FFmpeg @FFMPEG_VERSION@.
+@IF_FUTO@
+  * Bundle restic @RESTIC_VERSION@ and restic-proxy @RESTIC_PROXY_VERSION@ for
+    Immich's FUTO Backups feature.
+@ENDIF_FUTO@
+  * Add the immich.service systemd unit. It runs as the immich system user
+    and depends on postgresql@17-main and valkey-server.
+  * Depend on adduser, postgresql-17, postgresql-17-vchord and
+    valkey-server, plus perl (for the bundled exiftool) and the libc6,
+    libgcc-s1 and libstdc++6 versions the bundled native modules need.
+  * Ship the reverse-geocoding data (GeoNames cities500, admin1/admin2
+    codes and countryInfo, plus Natural Earth @NATURAL_EARTH_VERSION@ country boundaries)
+    in /opt/immich/build/geodata. The server fails to start without it.
+  * Build Immich's image stack from source into /opt/immich/runtime/vips:
+    libvips @LIBVIPS_VERSION@, libheif with libde265 HEVC decoding, libjxl, LibRaw,
+    ImageMagick and jpegli, with the revisions and flags of upstream's
+    base image. Compile sharp against it. This adds HEIC, JPEG XL and
+    camera RAW support, which sharp's prebuilt libvips lacks. Remove the
+    sharp prebuilts so a broken binding fails loudly.
+  * postinst: enable immich.service on first installation only, so a later
+    `systemctl disable` is respected. Start it on configure when it is
+    enabled, which also covers reinstalling after `apt remove` and
+    restarting it after an upgrade. A disabled service is never started.
+  * Turn machine learning off by default
+    (IMMICH_MACHINE_LEARNING_ENABLED=false in immich.service), since the
+    ML service is not packaged. Add /usr/lib/immich/apply-defaults, run once
+    from postinst, which saves OCR as off unless the administrator already
+    chose a setting.
+  * Upgrade safety: dump the database before every upgrade to a different
+    Immich release (preinst), refuse to install an older Immich release,
+    depend on the VectorChord/pgvector versions Immich supports, and update
+    those extensions as the postgres superuser when their packages change
+    (dpkg trigger running /usr/lib/immich/db-extensions).
+  * Add /usr/lib/immich/restore-dump, which restores a database dump by
+    dropping and recreating the database, for rolling back an upgrade.
+  * Add Lintian overrides, with reasons, for the findings expected from a
+    self-contained bundled application under /opt.
+  * Remove Android, iOS, macOS, Windows and musl prebuilds and the
+    better-sqlite3 build intermediates. None of them can load on Debian
+    @DEB_ARCH@.
+  * postinst: create the immich system account (home /nonexistent) and
+    /opt/immich/config (root:immich, 0750). Add the
+    /usr/lib/immich/postgresql-setup helper. As the postgres user it creates
+    the extensions Immich's schema declares, because the immich role cannot
+    create untrusted extensions during migration.
+  * Add a DEP-5 copyright file, README.Debian, and the license and notice
+    texts for FFmpeg and fdk-aac-stripped. Generate a per-package
+    JavaScript license inventory at build time.
+@IF_FUTO@
+  * Ship the restic licence and the FUTO Source First License 1.1.
+@ENDIF_FUTO@
+@IF_NATIVE_CORE@
+  * Ship the notices of the Immich native_core Rust crates.
+@ENDIF_NATIVE_CORE@
+
+ -- @MAINTAINER@  @DATE@

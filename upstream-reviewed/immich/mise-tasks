@@ -1,0 +1,53 @@
+{
+  ".:plugins": {
+    "run": [
+      "pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter @immich/plugin-core install --frozen-lockfile",
+      "pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter @immich/plugin-core build"
+    ]
+  },
+  ".:sdk:build": {
+    "dir": "packages/sdk",
+    "run": "pnpm build"
+  },
+  ".:sdk:install": {
+    "dir": "packages/sdk",
+    "run": "pnpm --filter @immich/sdk install --frozen-lockfile"
+  },
+  "packages/cli:build": {
+    "env": {
+      "_": {
+        "path": "./node_modules/.bin"
+      }
+    },
+    "run": "vite build"
+  },
+  "packages/cli:install": {
+    "run": "pnpm install --filter @immich/cli --frozen-lockfile"
+  },
+  "packages/plugin-core:build": {
+    "depends": [
+      "install"
+    ],
+    "run": "pnpm --filter @immich/plugin-sdk --filter @immich/plugin-core build"
+  },
+  "packages/plugin-core:install": {
+    "run": "pnpm install --frozen-lockfile"
+  },
+  "server:build": {
+    "env": {
+      "_": {
+        "path": "./node_modules/.bin"
+      }
+    },
+    "run": "nest build"
+  },
+  "server:install": {
+    "run": "pnpm install --filter immich --frozen-lockfile"
+  },
+  "web:build": {
+    "run": "pnpm run build"
+  },
+  "web:install": {
+    "run": "pnpm install --filter immich-web --frozen-lockfile"
+  }
+}
