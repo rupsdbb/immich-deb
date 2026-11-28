@@ -148,7 +148,7 @@ mount namespace, so building never touches `/opt`, even where Immich is installe
 
 `publish-immich-deb.sh [--init] [--url URL] [--key-name NAME] [--mirror] [--repo DIR]
 [--dist NAME] [--component NAME] [--arches LIST] [--key FPR] [--keyring FILE] [--replace]
-[--prune-pool N] [file.deb ...]`
+[--unchecked] [--prune-pool N] [file.deb ...]`
 
 Copies packages into `pool/`, regenerates `Packages` for each architecture, writes `Release`
 and signs it (`InRelease`, `Release.gpg`). Nothing in the repository changes until the
@@ -160,8 +160,11 @@ content unless `--replace` is given: clients that already downloaded a version r
 changed file under the same version, so bump the revision instead. It also refuses a `.deb`
 that does not read back completely (a truncated copy passes `dpkg-deb --info`, so the whole
 archive is read), whose architecture the repository does not index, or that does not match
-the `.sha256` file next to it. It refuses to publish a repository in which no version of a
-package it provides (VectorChord) satisfies the newest `immich`'s dependency on it, as
+the `.sha256` file next to it. That file is also required: the build writes it only after
+its checks passed (the smoke test, and Lintian unless built with `--no-lintian`), so a `.deb`
+without it (the package of a failed build, left in `out/.incoming/`, or one copied without its
+`.sha256`) is refused unless `--unchecked` is given. It refuses to publish a repository in
+which no version of a package it provides (VectorChord) satisfies the newest `immich`'s dependency on it, as
 mirroring a VectorChord outside Immich's range or `--prune-pool` could otherwise leave.
 Only one publish per repository runs at a time (from any user or copy of the kit), and it
 warns when the signing key, or the subkey that signs, expires within 180 days. With no
@@ -223,7 +226,7 @@ both architectures from one repository:
 2. copy the arm64 `.deb` to the repository host and publish both there:
 
    ```sh
-   scp pi:immich-deb-build/out/immich_3.4.2-5_arm64.deb .
+   scp pi:immich-deb-build/out/immich_3.4.2-5_arm64.deb{,.sha256} .
    ./publish-immich-deb.sh ~/immich-deb-build/out/immich_3.4.2-5_amd64.deb immich_3.4.2-5_arm64.deb
    ```
 
@@ -313,7 +316,7 @@ packaging rebuilds count as versions too (3.4.2-5 and 3.4.2-6 are two).
 | Stage | What it guards against |
 |---|---|
 | **Preflight** (every build; `--check` runs only this) | Resolves every pin, confirms the checkout matches the tag, checks assumed paths and that the tool downloads (Node.js, pnpm, extism, extism-js, binaryen, FFmpeg) answer; the first run on a machine also installs the build dependencies. The database extensions `postgresql-setup` creates are read from the release's own schema declaration (`server/src/schema/index.ts`), so a release that adds one needs no kit change. |
-| **Upstream drift guard** (`lib/drift.py`, `upstream-reviewed/`) | This kit re-implements upstream recipes, so it compares them with a reviewed snapshot: base-images' `server/Dockerfile`, `sources/*.sh` and component list; Immich's `server/Dockerfile`, mise tool names and install/build tasks, `package.json` build scripts and `workspace:` dependencies. Versions and digests are normalised out (they are read automatically). Any other change stops the build with a diff: update the kit, then re-run with `--accept-upstream` to record the review. |
+| **Upstream drift guard** (`lib/drift.py`, `upstream-reviewed/`) | This kit re-implements upstream recipes, so it compares them with a reviewed snapshot: base-images' `server/Dockerfile`, `sources/*.sh`, the library patches, `server/policy.xml` (installed as the ImageMagick policy) and component list; Immich's `server/Dockerfile`, mise tool names and install/build tasks, `package.json` build scripts and `workspace:` dependencies. Versions and digests are normalised out (they are read automatically). Any other change stops the build with a diff: update the kit, then re-run with `--accept-upstream` to record the review. |
 | **Isolation** | The build re-executes itself under `env -i` in its own process group (an interrupt stops every child). `HOME`, XDG directories, `TMPDIR` and the pnpm store live in the workspace, so user configuration cannot leak in and nothing is written outside it. `/tmp` is not used (it is a small tmpfs on Debian 13). |
 | **Network** | Connect and stall timeouts for every download; downloads, git and `pnpm install` are retried. Every completed component has a `.done` marker, so a re-run resumes. |
 | **Smoke test** (`lib/smoke-test.sh`) | The staged tree is mounted at `/opt/immich` in a private namespace and checked: every ELF object resolves its libraries; node, ffmpeg, ffprobe, vips and (when bundled) restic run; sharp uses the bundled libvips with HEIF, JPEG XL and ImageMagick; a real HEVC HEIC decodes; AVIF/JXL/JPEG/WebP round-trip; ImageMagick refuses an MVG file (Immich's hardened `policy.xml` is in effect); exiftool runs; the server's module graph imports; the CLI runs; web UI, geodata and core plugin are present. |

@@ -5,7 +5,8 @@ The files under base-images/ and immich/ are copied, some lightly normalised (im
 tags and digests replaced by placeholders, lists extracted), from:
 
   immich-app/base-images  https://github.com/immich-app/base-images
-                          server/Dockerfile, server/sources/*.sh, component list
+                          server/Dockerfile, server/sources/*.sh, the library patches
+                          (server/sources/*-patches/), server/policy.xml, component list
   immich-app/immich       https://github.com/immich-app/immich
                           server/Dockerfile, mise.toml files (tool names and tasks),
                           package.json build scripts and workspace dependencies

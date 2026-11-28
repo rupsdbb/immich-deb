@@ -17,6 +17,10 @@
 #                     pool (N >= 2, so the previous version stays available for a rollback);
 #                     removed files are deleted only after the new indexes are published
 #   --keyring FILE    apt keyring of this repository (default /etc/apt/keyrings/immich-archive-keyring.gpg)
+#   --unchecked       also accept a .deb without its .sha256 file. build-immich-deb.sh writes
+#                     that file only after its checks passed (smoke test, and Lintian unless
+#                     built with --no-lintian), so by default only packages that passed them
+#                     (copied together with that file) are published
 #
 #   --init            set up the repository first (idempotent):
 #                       - create the pool/ and dists/ layout
@@ -37,7 +41,7 @@
 # with apt-get first.
 #
 # Safety: nothing under the repository changes unless every .deb is valid (reads back
-# completely, architecture indexed, matching its .sha256 file when one is next to it) and the
+# completely, architecture indexed, matching the .sha256 file its passing build wrote) and the
 # new Release file has been signed and verified against apt's keyring for this repository.
 # Only one publish runs at a time per repository. A warning is printed when the signing key
 # (or the subkey that signs) expires within 180 days.
@@ -53,7 +57,7 @@ done
 
 REPO=/srv/apt/immich; DIST=${DIST:-trixie}; COMPONENT=main; ARCHES="amd64 arm64"
 KEY_ID=${REPO_KEY:-}; APT_KEYRING=${APT_KEYRING:-/etc/apt/keyrings/immich-archive-keyring.gpg}
-REPLACE=0; DEBS=(); MIRROR_STATE=(); INIT=0; MIRROR=0; URL=""; KEY_NAME="Immich Debian Repository"; PRUNE_POOL=0
+REPLACE=0; UNCHECKED=0; DEBS=(); MIRROR_STATE=(); INIT=0; MIRROR=0; URL=""; KEY_NAME="Immich Debian Repository"; PRUNE_POOL=0
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) REPO=$2; shift 2 ;;
@@ -62,6 +66,7 @@ while [ $# -gt 0 ]; do
     --arches) ARCHES=$2; shift 2 ;;
     --key) KEY_ID=$2; shift 2 ;;
     --replace) REPLACE=1; shift ;;
+    --unchecked) UNCHECKED=1; shift ;;
     --prune-pool) PRUNE_POOL=$2; shift 2 ;;
     --keyring) APT_KEYRING=$2; shift 2 ;;
     --init) INIT=1; MIRROR=1; shift ;;
@@ -208,9 +213,18 @@ for deb in "${DEBS[@]}"; do
   pkg=$(dpkg-deb -f "$deb" Package); ver=$(dpkg-deb -f "$deb" Version); arch=$(dpkg-deb -f "$deb" Architecture)
   [ "$arch" = all ] || [[ " $ARCHES " == *" $arch "* ]] \
     || die "$deb: architecture $arch is not indexed by this repository (--arches \"$ARCHES\")"
+  # The build writes <deb>.sha256 only once every check passed: a package without it never
+  # passed them (left in out/.incoming by a failed build, or copied without it).
   if [ -f "$deb.sha256" ]; then
     [ "$(cut -d' ' -f1 "$deb.sha256")" = "$(sha256sum < "$deb" | cut -d' ' -f1)" ] \
       || die "$deb does not match $deb.sha256 (incomplete copy?)"
+  elif [ "$UNCHECKED" = 1 ]; then
+    echo "warning: $deb has no .sha256 file: publishing it unchecked (--unchecked)" >&2
+  else
+    die "$deb has no $(basename "$deb").sha256 next to it. build-immich-deb.sh writes that file
+  only after its checks passed (smoke test, Lintian unless --no-lintian), so this package has
+  not passed them (out/.incoming holds the packages of failed builds) or was copied without
+  it: copy the .sha256 along, or pass --unchecked to publish it anyway."
   fi
   name=${pkg}_${ver#*:}_$arch.deb
   [ "$(basename "$deb")" = "$name" ] || echo "note: $(basename "$deb") will be stored as $name"

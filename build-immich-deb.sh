@@ -236,9 +236,14 @@ if [ "$CHECK_ONLY" = 1 ]; then step "Preflight passed (--check)"; exit 0; fi
 
 # ----------------------------------------------------------------------------- tools
 step "Build tools"
+# An unpacked tool or runtime is reused only if it came from the same URL and checksum
+# (recorded in its .done): a re-pinned download under the same version is unpacked again.
+cached() {  # dir url sha256 -> true if dir/.done records this url and sha256
+  [ -f "$1/.done" ] && [ "$(cat "$1/.done")" = "$2 $3" ]
+}
 tool() {  # dir url sha256 kind
   local dir=$1 f
-  [ -e "$dir/.done" ] && return 0
+  cached "$dir" "$2" "$3" && return 0
   rm -rf "$dir"; mkdir -p "$dir"
   f=$(fetch "$2" "$3")
   case $4 in
@@ -246,7 +251,7 @@ tool() {  # dir url sha256 kind
     tar0) tar -xf "$f" -C "$dir" ;;
     gz)   gzip -dc "$f" > "$dir/$(basename "${2%.gz}" | sed -E 's/-(x86_64|aarch64)-linux-v[0-9.]*$//')"; chmod 0755 "$dir"/* ;;
   esac
-  touch "$dir/.done"
+  echo "$2 $3" > "$dir/.done"
 }
 NODE_DIR=$WS/tools/node-$NODE_VERSION
 tool "$NODE_DIR" "$NODE_URL" "$NODE_SHA256" tar
@@ -321,11 +326,11 @@ SHARP_VERSION=$(jq -r .version "$SHARP_PKG/package.json")
 # ----------------------------------------------------------------------------- runtimes
 step "Jellyfin FFmpeg $FFMPEG_VERSION"
 FFDIR=$WS/build/ffmpeg-$FFMPEG_VERSION
-if [ ! -e "$FFDIR/.done" ]; then
+if ! cached "$FFDIR" "$FFMPEG_URL" "$FFMPEG_SHA256"; then
   rm -rf "$FFDIR"; mkdir -p "$FFDIR/bin"
   tar -xJf "$(fetch "$FFMPEG_URL" "$FFMPEG_SHA256")" -C "$FFDIR/bin"
   [ -x "$FFDIR/bin/ffmpeg" ] && [ -x "$FFDIR/bin/ffprobe" ] || die "ffmpeg/ffprobe missing in archive"
-  touch "$FFDIR/.done"
+  echo "$FFMPEG_URL $FFMPEG_SHA256" > "$FFDIR/.done"
 fi
 "$FFDIR/bin/ffmpeg" -L 2>&1 | grep -q "GNU General Public License" || die "unexpected FFmpeg licence"
 

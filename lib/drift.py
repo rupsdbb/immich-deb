@@ -3,7 +3,9 @@
 """Detect changes in upstream build recipes that this kit re-implements by hand.
 
 build-image-stack.sh mirrors immich-app/base-images' server build scripts, and
-build-immich-deb.sh mirrors Immich's server/Dockerfile and workspace layout. If upstream
+build-immich-deb.sh mirrors Immich's server/Dockerfile and workspace layout. The files the
+build takes from base-images as they are (the library patches, server/policy.xml) are
+included too, so a change to them is reviewed before it is built. If upstream
 changes those recipes (new library, new flag, renamed package...), the kit must be
 reviewed instead of silently building something different from upstream's images.
 
@@ -47,6 +49,15 @@ def snapshot(base, src, out):
     (out / "base-images" / "server-Dockerfile").write_text(norm_dockerfile((bs / "Dockerfile").read_text()))
     for sh in sorted((bs / "sources").glob("*.sh")):
         shutil.copy(sh, out / "base-images" / "sources" / sh.name)
+    # Used as they are (applied, or installed into the package), so their contents are part
+    # of the review too: a changed patch or a loosened ImageMagick policy must not slip in.
+    for patch in sorted((bs / "sources").glob("*-patches/*")):
+        dest = out / "base-images" / "sources" / patch.parent.name / patch.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copy(patch, dest)
+    policy = bs / "policy.xml"
+    (out / "base-images" / "server-policy.xml").write_text(
+        policy.read_text() if policy.exists() else "MISSING\n")
     comps = sorted(p.stem for p in (bs / "sources").glob("*.json"))
     patches = sorted(str(p.relative_to(bs / "sources")) for p in (bs / "sources").glob("*-patches/*"))
     (out / "base-images" / "components").write_text("\n".join(comps + patches) + "\n")
