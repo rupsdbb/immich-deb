@@ -35,19 +35,48 @@ case "$1" in
             echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
         fi
         # The service sandbox (ProtectSystem=strict) allows writes to /data/immich only. A media
-        # directory elsewhere gets a drop-in naming it, created once; afterwards it is the
-        # administrator's (left alone, removed on purge only if still unchanged).
+        # directory elsewhere needs a ReadWritePaths= drop-in. postinst writes media-location.conf
+        # once, when no drop-in covers it yet; an existing media-location.conf is the
+        # administrator's and is never rewritten (removed on purge only if still unchanged).
         dropins=/etc/systemd/system/immich.service.d
         case $media in
             /data/immich | /data/immich/*) ;;
             *)
-                if ! grep -sqF -- "$media" "$dropins"/*.conf; then
+                # Covered: the media directory, or a parent, is an entry of an active (not
+                # commented) ReadWritePaths= line in some drop-in.
+                covered=1
+                if [ -d "$dropins" ]; then
+                    for f in "$dropins"/*.conf; do
+                        [ -f "$f" ] || continue
+                        if awk -v m="$media" '
+                            /^[[:space:]]*[#;]/ { next }
+                            /^[[:space:]]*ReadWritePaths[[:space:]]*=/ {
+                                sub(/^[^=]*=/, "")
+                                n = split($0, a, /[[:space:]]+/)
+                                for (i = 1; i <= n; i++) {
+                                    q = a[i]; gsub(/"/, "", q); sub(/^[-+]+/, "", q); gsub(/%%/, "%", q)
+                                    if (q != "" && (m == q || index(m, q "/") == 1)) found = 1
+                                }
+                            }
+                            END { exit !found }' "$f"; then
+                            covered=0
+                            break
+                        fi
+                    done
+                fi
+                if [ "$covered" = 0 ]; then
+                    :
+                elif [ -e "$dropins/media-location.conf" ]; then
+                    echo "immich: warning: the media directory $media is not in a ReadWritePaths= line of $dropins; Immich cannot write there until you add it to $dropins/media-location.conf (then: systemctl daemon-reload && systemctl restart immich)" >&2
+                else
                     install -d -m 0755 "$dropins"
+                    # systemd expands % specifiers in unit files: write % as %%.
+                    esc=$(printf '%s' "$media" | sed 's/%/%%/g')
                     cat > "$dropins/media-location.conf" <<EOF
 # Created by the immich package because IMMICH_MEDIA_LOCATION ($media) is outside
 # /data/immich, the only media path immich.service's sandbox allows writes to.
 [Service]
-ReadWritePaths="$media"
+ReadWritePaths="-$esc"
 EOF
                     echo "immich: created $dropins/media-location.conf so the service sandbox allows writes to $media" >&2
                 fi

@@ -61,22 +61,41 @@ Sandbox and ImageMagick policy
   read-only except the media directory (/data/immich) and
   /opt/immich/logs, /home and /root are read-only, /tmp is private, and
   it has no capabilities, no new privileges, a system-call filter and no
-  devices except GPU render nodes. `systemd-analyze security immich`
-  lists every setting.
+  devices except those of Immich's hardware transcoding modes (DRM render
+  nodes, NVIDIA, Rockchip mpp_service and dma_heap).
+  `systemd-analyze security immich` lists every setting.
 
   A media directory elsewhere (IMMICH_MEDIA_LOCATION) must be writable in
   the sandbox. When it is set before the package is installed or
-  upgraded, postinst creates
-  /etc/systemd/system/immich.service.d/media-location.conf for it. When
-  you move it later, create or edit that file yourself:
+  upgraded and no drop-in covers it yet, postinst creates
+  /etc/systemd/system/immich.service.d/media-location.conf for it. That
+  file is yours afterwards: postinst never rewrites it, and purge removes
+  it only if it is unchanged. When you move the media directory later,
+  edit it (or create it) yourself:
 
     [Service]
-    ReadWritePaths="/srv/photos"
+    ReadWritePaths="-/srv/photos"
 
-  then run `systemctl daemon-reload && systemctl restart immich`. The
-  same goes for an external library Immich should write to (it only
-  reads them, so normally nothing is needed). Hardware transcoding also
-  needs the immich user in the render group (`adduser immich render`).
+  then run `systemctl daemon-reload && systemctl restart immich`. (The
+  leading "-" lets Immich start when the disk is not mounted; Immich then
+  refuses to run without its media folders. Write a % in a path as %%.)
+  The same goes for an external library Immich should write to (it only
+  reads them, so normally nothing is needed).
+
+  Hardware transcoding: VAAPI and Quick Sync need the immich user in the
+  render group (`adduser immich render`). NVENC needs the NVIDIA driver's
+  modules loaded at boot (the sandbox cannot load them). Rockchip RKMPP
+  also uses /dev/rga and /dev/mali0, which are allowed with a drop-in:
+
+    [Service]
+    DeviceAllow=/dev/rga rw
+    DeviceAllow=/dev/mali0 rw
+
+  Device access for VAAPI/Quick Sync, NVENC and RKMPP under the sandbox
+  has not been tested on real hardware. If hardware transcoding fails,
+  check `journalctl -u immich` during a transcode, then add the missing
+  DeviceAllow= in a drop-in (`systemctl edit immich`), or switch Immich
+  back to software transcoding.
 
   The bundled ImageMagick, which libvips uses for formats it cannot read
   itself, uses Immich's own hardened policy (from immich-app/base-images,

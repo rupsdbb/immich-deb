@@ -38,7 +38,7 @@ UMask=0027
 # when it finds one not covered (see README.Debian, "Sandbox"):
 #   /etc/systemd/system/immich.service.d/media-location.conf
 #     [Service]
-#     ReadWritePaths=/srv/photos
+#     ReadWritePaths="-/srv/photos"
 # External libraries are read-only to Immich; outside /home and /root nothing more is needed.
 ProtectSystem=strict
 ReadWritePaths=-/data/immich /opt/immich/logs
@@ -65,10 +65,17 @@ SystemCallArchitectures=native
 # Refused calls fail with EPERM instead of killing the server (libuv falls back, e.g. io_uring).
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# Only the standard pseudo-devices, plus GPU render nodes for hardware transcoding (which
-# also needs the immich user in the render group).
+# Only the standard pseudo-devices, plus the devices of Immich's hardware transcoding modes:
+# VAAPI/QSV (DRM render nodes; the immich user needs the render group), NVENC/NVDEC (NVIDIA),
+# RKMPP (Rockchip: mpp_service, dma_heap; /dev/rga and /dev/mali0 are misc devices, too broad
+# a class to allow here: see README.Debian). Classes absent on this machine are ignored.
 DevicePolicy=closed
 DeviceAllow=char-drm rw
+DeviceAllow=char-nvidia-frontend rw
+DeviceAllow=char-nvidia-uvm rw
+DeviceAllow=char-nvidia-caps rw
+DeviceAllow=char-mpp_service rw
+DeviceAllow=char-dma_heap rw
 # Not MemoryDenyWriteExecute: Node.js's JIT compiler needs writable executable memory.
 
 [Install]
