@@ -39,8 +39,12 @@ explains how to enable it.
   application 3–7, packaging 4, Lintian 6–7). Building a new Immich version reuses the
   cached components: about 13 minutes when only the application changed, about 35 when the
   release also moved to a new base image (the image stack is recompiled; 3.3.6 → 3.4.0 did).
-  Rebuilding with changed packaging only takes about 11 minutes. arm64 builds
-  have not been timed yet; expect a Raspberry Pi to take several times longer.
+  Rebuilding with changed packaging only takes about 11 minutes. An arm64 first build in a
+  QEMU-emulated VM (TCG, 4 vCPUs, on an amd64 host) took about 8 hours before Lintian (image
+  stack 5.5 h, application 45 min), and Lintian alone ran for more than 8 hours there without
+  finishing; on such a VM, build with `--no-lintian` and run Lintian on an amd64 machine
+  instead (it reads arm64 packages too: 7.5 minutes for the same package). Real arm64
+  hardware (a Raspberry Pi 4/5) has not been timed yet.
 - Unprivileged user namespaces (`unshare -rm`), enabled by default on Debian.
 - A user with working `sudo` (both scripts install missing tools with `apt-get`;
   publishing writes the repository with `sudo install`). On Debian, `sudo` is not set up if
@@ -226,9 +230,13 @@ both architectures from one repository:
 The repository indexes amd64 and arm64, VectorChord is mirrored for both (`MIRROR_ARCHES`), and
 the client `immich.sources` does not pin an architecture, so every client installs its own.
 
-Status: the arm64 code paths (platform pins, OCI image selection, prebuild pruning, mirroring)
-are in place and the amd64 build was re-verified after adding them, but no arm64 package has
-been built on real hardware yet.
+Status: an arm64 package (3.4.2-1, built before the service sandbox and the ImageMagick
+policy were added) was built in a QEMU-emulated Debian 13 arm64 VM. It passed the smoke test and
+Lintian (run on amd64), installed from the VM's own repository in 39 minutes, and ran Immich as
+an aarch64 binary. JPEG and HEIC uploads got thumbnails and previews, and Immich came back on
+its own after a reboot. The first start under emulation spent about 25 minutes importing the
+reverse-geocoding data before the job queue ran. No arm64 package has been built or run on
+real arm64 hardware yet.
 
 ## Releasing a new version
 
