@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Look for new Immich releases daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+# Catch up after the machine was off at the scheduled time.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

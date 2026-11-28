@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds a new Immich release when one appears (watch-immich-releases.sh). Never publishes.
+# A systemd *user* unit for the account that builds; see the README ("Watching for new
+# releases"). Edit the path if the kit is not in ~/immich-deb.
+[Unit]
+Description=Build new Immich releases as Debian packages (no publishing)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/immich-deb/watch-immich-releases.sh
+# A build takes 15-45 minutes on amd64 and hours on slow arm64 hardware.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle

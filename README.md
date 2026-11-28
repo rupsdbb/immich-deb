@@ -15,6 +15,8 @@ sudo apt update && sudo apt install immich
 
 Later releases: build the new version, publish it without `--init`, then `sudo apt upgrade`
 on the clients (see [Releasing a new version](#releasing-a-new-version)).
+`watch-immich-releases.sh` can do the building daily, leaving the publishing to you (see
+[Watching for new releases](#watching-for-new-releases)).
 
 The package installs Immich under `/opt/immich` with its own Node.js, Jellyfin FFmpeg, a
 libvips image stack (HEIC/HEVC, JPEG XL, camera RAW) and, from Immich 3.4.0, restic for FUTO
@@ -254,6 +256,51 @@ recipe change, see the drift guard under [Safeguards](#safeguards). To change on
 packaging of the version already published, rebuild it: it gets the next revision, which
 apt treats as an upgrade.
 
+## Watching for new releases
+
+`watch-immich-releases.sh` asks GitHub for the latest Immich release and, when it is newer
+than the last package built in the workspace, runs `build-immich-deb.sh` for it. It never
+publishes: a successful build waits in `out/` until you have tested it and published it
+yourself, so a release reaches your clients only when you decide.
+
+```sh
+./watch-immich-releases.sh --check        # report only (exit 4 if a newer release exists)
+./watch-immich-releases.sh                # build it if there is one (with --prune 2)
+./watch-immich-releases.sh -- --prune 3   # options after -- go to build-immich-deb.sh
+```
+
+It builds only when a release newer than the last build appears, about one build per Immich
+release; on other days it only asks GitHub and stops. Its builds run with `--prune 2` by
+default (keep the two newest versions in the workspace, each with its newest package in
+`out/`; older ones stay in the repository's pool once published), so unattended builds do not
+fill the disk; options after `--` replace that default, and a bare `--` passes none.
+
+Each release is tried once. A build that fails, or stops because upstream recipes changed
+(exit 3: review the diff, then `build-immich-deb.sh <version> --accept-upstream`), is not
+repeated every day; `--retry` tries it again, and building it yourself or a newer release
+supersedes it. A run that finds another build going on in the workspace leaves it and
+tries next time. `--min-age HOURS` waits until a release has been out that long, so that a
+quick follow-up fix release can replace it. The build log is in
+`logs/watch-<version>-<date>.log`; set `WATCH_NOTIFY` in `config.env` (or `--notify CMD`) to
+receive the report of each build on a command's standard input, for example
+`mail -s immich-deb you@example.org`.
+
+To run it daily as a systemd user service of the build account (`systemd/` holds the units;
+they expect the kit in `~/immich-deb`, so edit `ExecStart=` if it is elsewhere):
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp systemd/immich-deb-watch.service systemd/immich-deb-watch.timer ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now immich-deb-watch.timer
+sudo loginctl enable-linger "$USER"     # run the timer also while you are not logged in
+journalctl --user -u immich-deb-watch   # reports
+```
+
+The build installs missing build tools with `sudo apt-get`, which an unattended run cannot
+do if `sudo` needs a password: run one build by hand first (or after a kit update that adds
+build dependencies). A build uses the machine's CPUs for 15–45 minutes on amd64 (the timer
+runs it at low CPU and I/O priority) and needs the workspace's free disk space.
+
 ## On the client
 
 `apt install immich` creates the `immich` system user, an `immich` database (with its
@@ -332,6 +379,8 @@ fields) by streaming them, without unpacking to disk.
 ```
 build-immich-deb.sh       main build
 publish-immich-deb.sh     repository publishing
+watch-immich-releases.sh  builds new upstream releases (never publishes)
+systemd/                  user service and daily timer for the watcher
 config.env.example        settings template (copy to config.env, which git ignores)
 lib/pins.py               reads pins from mise.lock, Dockerfile and package.json
 lib/oci.py                anonymous ghcr.io client (labels, file extraction), digest-verified
