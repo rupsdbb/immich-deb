@@ -1,0 +1,10 @@
+{
+  "version": 0,
+  "name": "immich-deb",
+  "menu": {
+    "index": {
+      "label": "Immich packages",
+      "order": 90
+    }
+  }
+}

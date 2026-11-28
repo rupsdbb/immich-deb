@@ -14,7 +14,8 @@ sudo apt update && sudo apt install immich
 ```
 
 Later releases: build the new version, publish it without `--init`, then `sudo apt upgrade`
-on the clients (see [Releasing a new version](#releasing-a-new-version)).
+on the clients (see [Releasing a new version](#releasing-a-new-version)). The same can be
+done from a browser with the [Cockpit page](#web-interface-cockpit).
 `watch-immich-releases.sh` can do the building daily, leaving the publishing to you (see
 [Watching for new releases](#watching-for-new-releases)).
 
@@ -308,6 +309,41 @@ do if `sudo` needs a password: run one build by hand first (or after a kit updat
 build dependencies). A build uses the machine's CPUs for 15–45 minutes on amd64 (the timer
 runs it at low CPU and I/O priority) and needs the workspace's free disk space.
 
+## Web interface (Cockpit)
+
+`cockpit/` is a page for [Cockpit](https://cockpit-project.org), Debian's web console, so the
+whole cycle can be run from a browser without the commands above: see whether a new Immich
+release is out, build it and follow the build, publish a package, update VectorChord, remove
+old versions from the repository, turn the daily automatic builds on or off, and update
+Immich on the build machine itself. Every step that changes something asks first and says
+what it will do; publishing shows the version clients will be offered.
+
+Install it once on the build machine, as the user who builds:
+
+```sh
+sudo apt install cockpit
+mkdir -p ~/.local/share/cockpit
+ln -s ~/immich-deb/cockpit ~/.local/share/cockpit/immich-deb    # a link, so it finds the kit
+```
+
+Then open `https://<build-machine>:9090`, log in with that user's account and choose
+**Immich packages**. Cockpit is reachable from the whole network on port 9090; limit that
+with a firewall if needed.
+
+The page runs everything as the logged-in user, through the kit's own scripts (it adds no
+logic of its own). Where a script uses `sudo` (installing build tools, writing the
+repository, `loginctl`, `apt-get`), sudo's password prompt appears as a dialog and the
+password goes to sudo only. Builds run as the systemd user unit `immich-deb-build.service`
+and log to `logs/ui-build-<version>-<date>.log`, so they continue when the page is closed,
+but stop when your last session ends unless "Keep running when logged out" (`loginctl
+enable-linger`) is on; the page offers to turn that on. Before a build starts, a preflight
+(`--check`) runs; if upstream recipes changed, the page shows the diff and accepts it
+(`--accept-upstream`) only after a warning that this is a review of the kit. The repository
+folder defaults to `/srv/apt/immich` and can be changed on the page (stored in the browser).
+`lib/ui-status.sh` collects what the page shows, as JSON. The page follows Cockpit's look
+(PatternFly's colours, Cockpit's Red Hat fonts, its light/dark setting) with a small style
+sheet of its own, without bundling PatternFly.
+
 ## On the client
 
 `apt install immich` creates the `immich` system user, an `immich` database (with its
@@ -389,6 +425,8 @@ publish-immich-deb.sh     repository publishing
 watch-immich-releases.sh  builds new upstream releases (never publishes)
 systemd/                  user service and daily timer for the watcher
 tests/watch-test.sh       self-test of the watcher (simulated release, stand-in build; offline)
+cockpit/                  web interface: a Cockpit page, styled like Cockpit (PatternFly)
+lib/ui-status.sh          state of kit, workspace, repository and machine as JSON, for the page
 config.env.example        settings template (copy to config.env, which git ignores)
 lib/pins.py               reads pins from mise.lock, Dockerfile and package.json
 lib/oci.py                anonymous ghcr.io client (labels, file extraction), digest-verified
