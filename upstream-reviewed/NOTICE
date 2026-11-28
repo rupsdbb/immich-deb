@@ -20,4 +20,5 @@ They are not used to build anything. lib/drift.py compares them with the upstrea
 recipes of each build and stops the build when upstream has changed something that
 this kit re-implements; `build-immich-deb.sh <version> --accept-upstream` replaces
 them after review. The current snapshot was taken from base-images commit
-c15f4ca09a26ae1dc905e351dedc79579f63960a and Immich v3.4.1 (identical for v3.4.2).
+c15f4ca09a26ae1dc905e351dedc79579f63960a and Immich v3.4.2 (the Immich files are
+identical for v3.4.1); the library patches and server/policy.xml were added to it then.
