@@ -34,6 +34,25 @@ case "$1" in
         elif ! runuser -u immich -- test -w "$media"; then
             echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
         fi
+        # The service sandbox (ProtectSystem=strict) allows writes to /data/immich only. A media
+        # directory elsewhere gets a drop-in naming it, created once; afterwards it is the
+        # administrator's (left alone, removed on purge only if still unchanged).
+        dropins=/etc/systemd/system/immich.service.d
+        case $media in
+            /data/immich | /data/immich/*) ;;
+            *)
+                if ! grep -sqF -- "$media" "$dropins"/*.conf; then
+                    install -d -m 0755 "$dropins"
+                    cat > "$dropins/media-location.conf" <<EOF
+# Created by the immich package because IMMICH_MEDIA_LOCATION ($media) is outside
+# /data/immich, the only media path immich.service's sandbox allows writes to.
+[Service]
+ReadWritePaths="$media"
+EOF
+                    echo "immich: created $dropins/media-location.conf so the service sandbox allows writes to $media" >&2
+                fi
+                ;;
+        esac
 
         /usr/lib/immich/postgresql-setup
         # What preinst deferred because PostgreSQL was not running (downgrade check and

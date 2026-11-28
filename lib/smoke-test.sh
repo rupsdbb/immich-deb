@@ -56,6 +56,14 @@ const sharp = require('sharp');
   console.log('avif jxl jpeg webp ok');
 })().catch(e => { console.error(e.message); process.exit(1); });"
 
+check "ImageMagick policy refuses MVG (hardened policy in effect)" bash -c "
+t=\$(mktemp -d); trap 'rm -rf \"\$t\"' EXIT
+printf 'viewbox 0 0 8 8\nfill red\nrectangle 0 0 8 8\n' > \"\$t/x.mvg\"
+out=\$(env -u MAGICK_CONFIGURE_PATH -u MAGICK_HOME '$O/runtime/vips/bin/vips' magickload \"mvg:\$t/x.mvg\" \"\$t/x.png\" 2>&1)
+if [ -e \"\$t/x.png\" ]; then echo 'MVG was rendered: the default policy is in effect' >&2; exit 1; fi
+grep -q 'not authorized by the security policy' <<<\"\$out\" || { echo \"\$out\" >&2; exit 1; }
+echo 'MVG refused'"
+
 echo "--- application"
 EXIFTOOL=$(ls -d "$O"/app/server/node_modules/.pnpm/exiftool-vendored.pl@*/node_modules/exiftool-vendored.pl/bin/exiftool | head -1)
 check "exiftool script is executable" test -x "$EXIFTOOL"

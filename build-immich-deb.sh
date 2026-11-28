@@ -583,6 +583,13 @@ cp -a "$STACK/prefix" "$O/runtime/vips"
   find . \( -name '*.a' -o -name '*.la' \) -delete
   find bin -type f ! -name 'vips*' -delete 2>/dev/null || true
   find . -type l ! -exec test -e {} \; -delete )
+# Immich's hardened ImageMagick policy (base-images server/policy.xml, which its Dockerfile
+# copies to /etc/ImageMagick): libvips hands formats it cannot read itself to ImageMagick, and
+# ImageMagick's default policy allows MVG, MSL, URL, TEXT, delegates, ... in uploaded files.
+# The bundled ImageMagick reads its policy from its own prefix, so it replaces the default there.
+[ -f "$BI/server/policy.xml" ] || die "base-images $BASE_IMAGES_REV has no server/policy.xml"
+[ -f "$O/runtime/vips/etc/ImageMagick-7/policy.xml" ] || die "ImageMagick's policy.xml not found in the image stack"
+install -m 0644 "$BI/server/policy.xml" "$O/runtime/vips/etc/ImageMagick-7/policy.xml"
 
 # sharp: our binding; remove the prebuilt binding and its limited libvips
 SP=$O/app/server/node_modules/.pnpm/${SHARP_PKG#"$APPB"/server/node_modules/.pnpm/}

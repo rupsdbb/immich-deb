@@ -13,6 +13,13 @@ case "$1" in
         deb-systemd-helper purge immich.service >/dev/null || true
         # Package state only (the deferred pre-upgrade dump marker); no user data lives here.
         rm -rf /var/lib/immich
+        # The sandbox drop-in postinst created, unless the administrator has changed it.
+        f=/etc/systemd/system/immich.service.d/media-location.conf
+        if [ -f "$f" ] && head -n 1 "$f" | grep -q '^# Created by the immich package' &&
+            [ "$(grep -vc '^#' "$f")" = 2 ]; then
+            rm -f "$f"
+            rmdir /etc/systemd/system/immich.service.d 2>/dev/null || true
+        fi
 
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload
