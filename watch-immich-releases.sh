@@ -55,8 +55,12 @@ while [ $# -gt 0 ]; do
 done
 [[ $MIN_AGE =~ ^[0-9]+$ ]] || { echo "--min-age takes a number of hours" >&2; exit 2; }
 for a in "${BUILD_ARGS[@]}"; do
-  case $a in --revision|--clean|--accept-upstream|--check)
-    echo "$a is not for unattended builds: run build-immich-deb.sh yourself for that" >&2; exit 2 ;;
+  case $a in
+    --revision|--clean|--accept-upstream|--check)
+      echo "$a is not for unattended builds: run build-immich-deb.sh yourself for that" >&2; exit 2 ;;
+    # The watcher's lock and state live in the workspace it builds in: it must be the same one.
+    --workspace|--workspace=*)
+      echo "give --workspace before --: the watcher passes it to the build itself" >&2; exit 2 ;;
   esac
 done
 
@@ -73,8 +77,10 @@ notify() {
 }
 
 # ---------------------------------------------------------------- latest release
-json=$(curl -fsSL --retry 3 --max-time 60 -H "Accept: application/vnd.github+json" \
-  https://api.github.com/repos/immich-app/immich/releases/latest) || {
+# IMMICH_RELEASE_URL replaces the GitHub API address (tests/watch-test.sh feeds it a
+# simulated response through a file:// URL).
+RELEASE_URL=${IMMICH_RELEASE_URL:-https://api.github.com/repos/immich-app/immich/releases/latest}
+json=$(curl -fsSL --retry 3 --max-time 60 -H "Accept: application/vnd.github+json" "$RELEASE_URL") || {
   say "could not ask GitHub for the latest Immich release"; exit 1; }
 read -r TAG PUBLISHED < <(printf '%s' "$json" | python3 -I -c '
 import json, sys

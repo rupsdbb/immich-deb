@@ -273,7 +273,9 @@ It builds only when a release newer than the last build appears, about one build
 release; on other days it only asks GitHub and stops. Its builds run with `--prune 2` by
 default (keep the two newest versions in the workspace, each with its newest package in
 `out/`; older ones stay in the repository's pool once published), so unattended builds do not
-fill the disk; options after `--` replace that default, and a bare `--` passes none.
+fill the disk; options after `--` replace that default, and a bare `--` passes none. Give
+`--workspace` before `--` (it is refused after it), so that the watcher's lock and state
+are in the workspace the build uses.
 
 Each release is tried once. A build that fails, or stops because upstream recipes changed
 (exit 3: review the diff, then `build-immich-deb.sh <version> --accept-upstream`), is not
@@ -295,6 +297,11 @@ systemctl --user daemon-reload && systemctl --user enable --now immich-deb-watch
 sudo loginctl enable-linger "$USER"     # run the timer also while you are not logged in
 journalctl --user -u immich-deb-watch   # reports
 ```
+
+`tests/watch-test.sh` checks the watcher's decisions without network access or a real build:
+it feeds it a simulated GitHub answer and replaces the build and publish scripts with
+stand-ins (successful, failed and drift-stopped builds, retries, locks, option handling, and
+that it never publishes).
 
 The build installs missing build tools with `sudo apt-get`, which an unattended run cannot
 do if `sudo` needs a password: run one build by hand first (or after a kit update that adds
@@ -381,6 +388,7 @@ build-immich-deb.sh       main build
 publish-immich-deb.sh     repository publishing
 watch-immich-releases.sh  builds new upstream releases (never publishes)
 systemd/                  user service and daily timer for the watcher
+tests/watch-test.sh       self-test of the watcher (simulated release, stand-in build; offline)
 config.env.example        settings template (copy to config.env, which git ignores)
 lib/pins.py               reads pins from mise.lock, Dockerfile and package.json
 lib/oci.py                anonymous ghcr.io client (labels, file extraction), digest-verified
