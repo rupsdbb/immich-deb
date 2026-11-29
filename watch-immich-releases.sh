@@ -13,7 +13,8 @@
 #
 # A release is tried once: after a failed build it is not retried automatically (that would
 # repeat a 40-minute failure every day) until you pass --retry, build it yourself, or a newer
-# release appears. A run that finds another build in progress is not counted as a try.
+# release appears. A run that finds another build in progress (before or as it starts its
+# own) is not counted as a try.
 #
 # Options:
 #   --workspace DIR   build workspace (default: as build-immich-deb.sh)
@@ -114,6 +115,8 @@ if [ "$TRIED" = "$LATEST" ] && [ "$RETRY" = 0 ]; then
   exit 0
 fi
 # Another build in this workspace (by hand, or a previous run still going): try next time.
+# (Only a first look: a build can still start between this check and ours. The build's own
+# lock catches that, and it is handled below as busy, not as a failed try.)
 if ! flock -n "$WS/.lock" true 2>/dev/null; then
   echo "another build is running in $WS; trying again next time"
   exit 0
@@ -132,6 +135,10 @@ if [ "$rc" = 0 ]; then
   say "Not published. Test it, then publish it with:"
   say "  $KIT/publish-immich-deb.sh ${deb:-<package>}"
   status=0
+elif grep -q "^another build is running in " "$LOG"; then
+  # Another build took the workspace after the check above: this release was not tried.
+  echo "another build started in $WS in the meantime; trying again next time (log: $LOG)"
+  exit 0
 elif grep -q "upstream build recipes changed since they were last reviewed" "$LOG"; then
   result=needs-review
   say "stopped: upstream build recipes changed since they were last reviewed."

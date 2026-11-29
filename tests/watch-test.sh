@@ -27,6 +27,7 @@ case $STUB_MODE in
   fail)  echo "ERROR: simulated build failure"; exit 1 ;;
   drift) echo "ERROR: upstream build recipes changed since they were last reviewed (diff above, also in"
          exit 1 ;;
+  busy)  echo "another build is running in $ws" >&2; exit 1 ;;   # its lock was taken after the watcher looked
 esac
 EOF
 printf '#!/bin/sh\necho "$*" >> "%s"\n' "$PUBLISHED" > "$T/kit/publish-immich-deb.sh"
@@ -141,6 +142,12 @@ watch built
 check "a second watcher: exits" has "another watch-immich-releases.sh is running"
 check "a second watcher: no build" no_build
 wait
+watch busy
+check "build lock taken after the watcher looked: exit 0" rc 0
+check "build lock taken after the watcher looked: says it tries again" has "trying again next time"
+check "build lock taken after the watcher looked: not counted as a try" state ""
+watch built
+check "next run after that: builds the release" build_args "3.5.1 --prune 2"
 
 echo "--- release lookup failures"
 printf '{"tag_name": "nightly-20261128", "published_at": "2026-11-28T00:00:00Z"}\n' > "$T/release.json"
