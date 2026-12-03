@@ -578,6 +578,14 @@ cp -a "$APPB/plugins" "$O/build/plugins"
 mkdir -p "$O/build/geodata"
 cp -a "$GEO/data/." "$O/build/geodata/"
 install -m 0644 "$GEO/SHA256SUMS" "$O/build/geodata/SOURCE-SHA256SUMS"
+# build-lock.json: where Immich's About dialog (server-info) looks up the versions of the image
+# libraries when there is no command-line tool to ask (it runs "magick --version", which the
+# package does not ship: ImageMagick is a libvips loader here). Same "sources" layout as the
+# Docker image's file, from the same base-images recipe the stack is built from.
+for n in libvips libheif libjxl libraw imagemagick; do
+  jq -c --arg n "$n" '{name: $n, version: (.version // "")}' "$BI/server/sources/$n.json"
+done | jq -s '{sources: .}' > "$O/build/build-lock.json"
+chmod 0644 "$O/build/build-lock.json"
 
 cp -a "$NODE_DIR" "$O/runtime/node"; rm -rf "$O/runtime/node/include" "$O/runtime/node/.done"
 cp -a "$FFDIR" "$O/runtime/ffmpeg"; rm -f "$O/runtime/ffmpeg/.done"

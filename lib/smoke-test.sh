@@ -79,5 +79,8 @@ console.log(names.join(', ')); process.exit(0);"
 check "CLI runs" node "$O/app/cli/bin/immich" --version
 check "web UI and geodata present" sh -c "test -s '$O/build/www/index.html' && test -s '$O/build/geodata/cities500.txt' && test -s '$O/build/geodata/geodata-date.txt'"
 check "core plugin present" test -s "$O/build/plugins/immich-plugin-core/dist/plugin.wasm"
+check "build-lock.json names the ImageMagick version (About dialog)" jq -er \
+  '[.sources[] | select(.name == "imagemagick" and .version != "")] | first | "imagemagick " + .version' \
+  "$O/build/build-lock.json"
 
 [ "$FAIL" = 0 ] && echo "smoke test: PASSED" || { echo "smoke test: FAILED"; exit 1; }
