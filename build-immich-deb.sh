@@ -556,7 +556,9 @@ else
   } > "$CHANGELOG"
 fi
 dpkg-parsechangelog -l "$CHANGELOG" -S Version | grep -qx "$DEB_VERSION" || die "changelog does not parse"
-long=$(sed -n '1,/^ -- /p' "$CHANGELOG" | awk 'length > 80 { print NR ": " $0 }')
+# The " -- name <email>  date" trailer is exempt: Lintian checks only the entry's text, and
+# a GitHub noreply address alone makes the trailer longer than 80 characters.
+long=$(sed -n '1,/^ -- /p' "$CHANGELOG" | awk '!/^ -- / && length > 80 { print NR ": " $0 }')
 [ -z "$long" ] || die "changelog lines longer than 80 characters (Lintian rejects them):
 $long"
 sed -n '1,/^ -- /p' "$CHANGELOG"

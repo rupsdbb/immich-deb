@@ -57,7 +57,7 @@ done
 
 REPO=/srv/apt/immich; DIST=${DIST:-trixie}; COMPONENT=main; ARCHES="amd64 arm64"
 KEY_ID=${REPO_KEY:-}; APT_KEYRING=${APT_KEYRING:-/etc/apt/keyrings/immich-archive-keyring.gpg}
-REPLACE=0; UNCHECKED=0; DEBS=(); MIRROR_STATE=(); INIT=0; MIRROR=0; URL=""; KEY_NAME="Immich Debian Repository"; PRUNE_POOL=0
+REPLACE=0; UNCHECKED=0; DEBS=(); MIRRORED=(); MIRROR_STATE=(); INIT=0; MIRROR=0; URL=""; KEY_NAME="Immich Debian Repository"; PRUNE_POOL=0
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) REPO=$2; shift 2 ;;
@@ -131,7 +131,7 @@ if [ "$MIRROR" = 1 ] && [ -n "${MIRROR_PACKAGES:-}" ]; then
           --date-file "$WORK/mirror-date-$arch" "${specs[@]}") \
       || die "mirroring from $MIRROR_URL failed"
     MIRROR_STATE+=("$arch")
-    while IFS= read -r f; do DEBS+=("$f"); echo "verified: $(basename "$f")"; done <<<"$got"
+    while IFS= read -r f; do DEBS+=("$f"); MIRRORED+=("$f"); echo "verified: $(basename "$f")"; done <<<"$got"
   done
 fi
 
@@ -214,8 +214,13 @@ for deb in "${DEBS[@]}"; do
   [ "$arch" = all ] || [[ " $ARCHES " == *" $arch "* ]] \
     || die "$deb: architecture $arch is not indexed by this repository (--arches \"$ARCHES\")"
   # The build writes <deb>.sha256 only once every check passed: a package without it never
-  # passed them (left in out/.incoming by a failed build, or copied without it).
-  if [ -f "$deb.sha256" ]; then
+  # passed them (left in out/.incoming by a failed build, or copied without it). Mirrored
+  # packages have no .sha256: mirror.py verified them against the pinned key's signed index.
+  mirrored=0
+  for m in "${MIRRORED[@]}"; do [ "$m" = "$deb" ] && mirrored=1; done
+  if [ "$mirrored" = 1 ]; then
+    :
+  elif [ -f "$deb.sha256" ]; then
     [ "$(cut -d' ' -f1 "$deb.sha256")" = "$(sha256sum < "$deb" | cut -d' ' -f1)" ] \
       || die "$deb does not match $deb.sha256 (incomplete copy?)"
   elif [ "$UNCHECKED" = 1 ]; then
