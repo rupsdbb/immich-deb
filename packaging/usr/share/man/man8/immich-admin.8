@@ -1,0 +1,67 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH IMMICH-ADMIN 8 2026 immich "Immich package"
+.SH NAME
+immich-admin \- run Immich's administration commands
+.SH SYNOPSIS
+.B immich-admin
+.I command
+.RI [ options ]
+.br
+.B immich-admin \-\-help
+.SH DESCRIPTION
+.B immich-admin
+runs the administration commands of the Immich server installed in
+.IR /opt/immich ,
+the way
+.B immich.service
+runs Immich: as the
+.B immich
+user, with the service's default settings and the settings in
+.IR /opt/immich/config/immich.env .
+Run it as root; it switches to the
+.B immich
+user itself.
+.PP
+.B immich-admin \-\-help
+lists the commands of the installed Immich release. They include:
+.TP
+.B reset-admin-password
+Set a new password for the administrator account, for example when it is forgotten.
+.TP
+.BR enable-password-login ", " disable-password-login
+Allow or refuse logging in with a password.
+.TP
+.BR enable-oauth-login ", " disable-oauth-login
+Allow or refuse logging in through OAuth.
+.TP
+.BR enable-maintenance-mode ", " disable-maintenance-mode
+Switch Immich's maintenance mode on or off.
+.TP
+.B list-users
+List the user accounts.
+.TP
+.BR grant-admin ", " revoke-admin
+Give a user administrator rights, or take them away.
+.TP
+.B change-media-location
+Update the database after the media directory has moved.
+.TP
+.B version
+Print the Immich version.
+.SH FILES
+.TP
+.I /opt/immich/config/immich.env
+Immich's settings, read as systemd reads it for
+.BR immich.service .
+Settings made only in a drop-in of
+.B immich.service
+are not read by
+.BR immich-admin .
+.SH EXAMPLES
+.nf
+sudo immich-admin reset-admin-password
+sudo immich-admin list-users
+.fi
+.SH SEE ALSO
+.BR systemctl (1),
+.I /usr/share/doc/immich/README.Debian

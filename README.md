@@ -369,6 +369,13 @@ from postinst), and the bundled ImageMagick uses Immich's hardened `policy.xml`,
 file cannot make it run programs or fetch URLs. Machine learning, the sandbox, upgrades and
 rollback: `/usr/share/doc/immich/README.Debian`.
 
+Immich's administration commands (forgotten admin password, list users, password or OAuth
+login on or off, maintenance mode) run with `sudo immich-admin <command>`; `sudo immich-admin
+--help` lists them, `man immich-admin` explains them. The `immich` user is added to the
+`render` and `video` groups at installation, so hardware transcoding (VAAPI, Quick Sync) needs
+no manual `adduser`. As in Immich's Docker image, the server runs on the mimalloc allocator
+(`libmimalloc3`, a dependency) and sizes Node's thread pool to the CPU count.
+
 ## Signing key
 
 `--init` generates the key in the publishing user's `~/.gnupg` with no passphrase and a
@@ -441,7 +448,8 @@ lib/debdiff.py            package comparison
 lib/mirror.py             verified copy of packages from another signed APT repository
 lib/prune.sh              workspace bookkeeping for --prune
 lib/js-license-inventory.mjs  per-package JavaScript licence list
-packaging/                DEBIAN scripts, systemd unit, helpers, doc templates (@PLACEHOLDERS@)
+packaging/                DEBIAN scripts, systemd unit, helpers, immich-admin and its man page,
+                          doc templates (@PLACEHOLDERS@)
 upstream-reviewed/        reviewed upstream recipes (AGPL-3.0, see its NOTICE)
 ```
 

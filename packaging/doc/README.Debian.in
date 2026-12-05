@@ -83,9 +83,14 @@ Sandbox and ImageMagick policy
   reads them, so normally nothing is needed).
 
   Hardware transcoding: VAAPI and Quick Sync need the immich user in the
-  render group (`adduser immich render`). NVENC needs the NVIDIA driver's
-  modules loaded at boot (the sandbox cannot load them). Rockchip RKMPP
-  also uses /dev/rga and /dev/mali0, which are allowed with a drop-in:
+  render group. The package adds it to the render and video groups (those
+  that exist) once, at the first installation of a version that does
+  this; if you take it out of a group, later upgrades leave that alone.
+  A group created later (a GPU driver installed afterwards) needs
+  `adduser immich render` and `systemctl restart immich`. NVENC needs the
+  NVIDIA driver's modules loaded at boot (the sandbox cannot load them).
+  Rockchip RKMPP also uses /dev/rga and /dev/mali0, which are allowed
+  with a drop-in:
 
     [Service]
     DeviceAllow=/dev/rga rw
@@ -104,6 +109,23 @@ Sandbox and ImageMagick policy
   coders are refused, so an uploaded file cannot make ImageMagick run
   programs, fetch URLs or read other files. The system ImageMagick
   (Debian's imagemagick package, if installed) is not affected.
+
+Administration commands (immich-admin)
+  Immich's administration commands run as root with immich-admin, which
+  switches to the immich user and reads /opt/immich/config/immich.env as
+  the service does:
+
+    sudo immich-admin reset-admin-password
+    sudo immich-admin list-users
+    sudo immich-admin --help
+
+  Settings made only in a drop-in of immich.service are not read by it.
+  See immich-admin(8).
+
+Memory allocator
+  Immich's start script loads the mimalloc allocator (libmimalloc3, a
+  dependency of this package) when it is installed, as Immich's Docker
+  image does.
 
 Upgrades and rollback
   Immich migrates its database schema itself when it starts. All pending migrations run

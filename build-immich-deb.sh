@@ -223,10 +223,13 @@ else
   echo "upstream recipes match the reviewed snapshot"
 fi
 problems=()
-for f in LICENSE server/bin/start.sh server/bin/immich-admin \
+for f in LICENSE server/bin/start.sh server/bin/immich-admin server/bin/get-cpus.sh \
          packages/cli/bin/immich packages/plugin-core/manifest.json pnpm-lock.yaml; do
   [ -e "$SRC/$f" ] || problems+=("missing $f")
 done
+# The package depends on libmimalloc3 because start.sh preloads this exact file (see Depends).
+grep -qF '/usr/lib/$(arch)-linux-gnu/libmimalloc.so.3' "$SRC/server/bin/start.sh" 2>/dev/null ||
+  problems+=("server/bin/start.sh no longer preloads libmimalloc.so.3: update the libmimalloc3 dependency")
 for v in NODE_URL PNPM_URL EXTISM_URL EXTISM_JS_URL BINARYEN_URL FFMPEG_URL; do
   retry 2 curl -fsIL -o /dev/null "${!v}" || problems+=("unreachable ${!v}")
 done
@@ -633,6 +636,9 @@ for f in "$KIT"/packaging/usr/lib/immich/*; do
   chmod 0755 "$ST/usr/lib/immich/${f##*/}"
 done
 subst "$KIT/packaging/immich.service.in" > "$ST/usr/lib/systemd/system/immich.service"
+install -D -m 0755 "$KIT/packaging/usr/sbin/immich-admin" "$ST/usr/sbin/immich-admin"
+install -d -m 0755 "$ST/usr/share/man/man8"
+gzip -9n -c "$KIT/packaging/usr/share/man/man8/immich-admin.8" > "$ST/usr/share/man/man8/immich-admin.8.gz"
 install -m 0644 "$KIT/packaging/doc/lintian-overrides" "$ST/usr/share/lintian/overrides/immich"
 
 DOC=$ST/usr/share/doc/immich
@@ -673,7 +679,9 @@ rm -rf "$TD"
 # unversioned entry, so apt cannot install a VectorChord/pgvector that Immich would refuse.
 # postgresql-17 is named explicitly: postgresql-setup, preinst and db-extensions use its
 # cluster and tools directly (not only through the extension packages that depend on it).
-DEPENDS=$(printf '%s, %s, %s, %s, %s' "postgresql-17" "$STATIC_DEPENDS" "$SHLIBS" "$VCHORD_DEPENDS" "$VECTOR_DEPENDS" | tr ',' '\n' \
+# libmimalloc3: Immich's start.sh preloads /usr/lib/<arch>-linux-gnu/libmimalloc.so.3 when it
+# exists, as Immich's Docker image does (mimalloc returns freed memory sooner than glibc).
+DEPENDS=$(printf '%s, %s, %s, %s, %s, %s' "postgresql-17" "libmimalloc3" "$STATIC_DEPENDS" "$SHLIBS" "$VCHORD_DEPENDS" "$VECTOR_DEPENDS" | tr ',' '\n' \
   | sed 's/^ *//' | grep -vxE 'postgresql-17-(vchord|pgvector)' | sort -u | paste -sd, | sed 's/,/, /g')
 echo "vector extensions: VectorChord $VCHORD_RANGE, pgvector $VECTOR_RANGE (from Immich's constants.ts)"
 # Installed-Size as dpkg-gencontrol computes it (each file's size rounded up to KiB, 1 KiB per

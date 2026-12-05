@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Immich's administration commands, run the way immich.service runs Immich: as the immich
+# user, with the service's default settings and /opt/immich/config/immich.env.
+#
+#   sudo immich-admin --help
+#   sudo immich-admin reset-admin-password
+#   sudo immich-admin list-users
+#
+# Settings made in a drop-in of immich.service (Environment= lines) are not read here; put
+# settings Immich's commands need, such as the database connection, in immich.env.
+set -eu
+
+if [ "$(id -un)" != immich ]; then
+    if [ "$(id -u)" = 0 ]; then
+        exec /usr/sbin/runuser -u immich -- /usr/sbin/immich-admin "$@"
+    fi
+    echo "immich-admin: run it as root: sudo immich-admin $*" >&2
+    exit 1
+fi
+
+# The defaults of immich.service (keep in step with its Environment= lines).
+export NODE_ENV=production
+export IMMICH_BUILD_DATA=/opt/immich/build
+export PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/opt/immich/runtime/restic/bin:/usr/bin:/bin:/opt/immich/app/server/bin
+export IMMICH_MACHINE_LEARNING_ENABLED=false
+export IMMICH_MEDIA_LOCATION=/data/immich
+
+# immich.env, read as systemd reads an EnvironmentFile (KEY=value lines, optional quotes,
+# # and ; comments); never run as shell code.
+env_file=/opt/immich/config/immich.env
+if [ -r "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        case $line in '' | '#'* | ';'*) continue ;; *=*) ;; *) continue ;; esac
+        key=$(printf '%s' "${line%%=*}" | sed 's/[[:space:]]*$//')
+        value=$(printf '%s' "${line#*=}" | sed 's/^[[:space:]]*//')
+        case $key in '' | [0-9]* | *[!A-Za-z0-9_]*) continue ;; esac
+        case $value in
+            \"*\") value=${value#\"}; value=${value%\"} ;;
+            \'*\') value=${value#\'}; value=${value%\'} ;;
+        esac
+        export "$key=$value"
+    done < "$env_file"
+else
+    echo "immich-admin: cannot read $env_file" >&2
+    exit 1
+fi
+
+umask 0027
+cd /opt/immich/app/server
+exec /opt/immich/app/server/bin/start.sh immich-admin "$@"

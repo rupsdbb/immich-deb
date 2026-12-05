@@ -11,7 +11,8 @@ case "$1" in
 
     purge)
         deb-systemd-helper purge immich.service >/dev/null || true
-        # Package state only (the deferred pre-upgrade dump marker); no user data lives here.
+        # Package state only (the deferred pre-upgrade dump and hardware-groups markers); no
+        # user data lives here.
         rm -rf /var/lib/immich
         # The sandbox drop-in postinst created, unless the administrator has changed it.
         f=/etc/systemd/system/immich.service.d/media-location.conf

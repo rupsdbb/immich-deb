@@ -14,6 +14,21 @@ case "$1" in
                 --disabled-password \
                 immich
         fi
+        # Hardware transcoding (VAAPI, Quick Sync) opens the DRM render nodes, which belong to
+        # the render group (the card nodes and some video devices to video). Done once per
+        # installation (marker), so that taking the immich user out of a group is respected
+        # by later upgrades; a group this system does not have is skipped. Immich is stopped
+        # here (or not yet started), so it picks up the groups when postinst starts it below.
+        if [ ! -e /var/lib/immich/hardware-groups ]; then
+            for group in render video; do
+                if getent group "$group" >/dev/null 2>&1 &&
+                    ! id -nG immich | tr ' ' '\n' | grep -qx "$group"; then
+                    adduser --quiet immich "$group"
+                fi
+            done
+            install -d -m 0755 /var/lib/immich
+            : > /var/lib/immich/hardware-groups
+        fi
 
         install -d -o root -g immich -m 0750 /opt/immich/config
         install -d -o immich -g immich -m 0750 /opt/immich/logs
