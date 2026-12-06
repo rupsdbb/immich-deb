@@ -38,6 +38,7 @@ explains how to enable it.
   4–5 GB after `--prune 1` (the pnpm download store is kept and grows a little with each
   release). Each build adds a ~235 MB package to `out/` and each published version ~235 MB
   to the repository; neither is pruned automatically (see `--prune` and `--prune-pool`).
+  Nothing in the workspace is unique: deleting it only makes the next build start from scratch.
 - Time, measured on 2-vCPU, 4 GB VMs: a first build took 36–45 minutes (image stack 18–22,
   application 3–7, packaging 4, Lintian 6–7). Building a new Immich version reuses the
   cached components: about 13 minutes when only the application changed, about 35 when the
@@ -146,6 +147,9 @@ the next build), and a build that fails Lintian leaves only its `.lintian` repor
 
 The image stack is compiled with prefix `/opt/immich/runtime/vips` inside an unprivileged
 mount namespace, so building never touches `/opt`, even where Immich is installed.
+
+Over SSH, start long builds with `nohup` or in tmux: a dropped connection otherwise kills
+them. A killed build is simply run again with the same command; it builds the same revision.
 
 ## publish-immich-deb.sh
 
@@ -394,6 +398,21 @@ timer. Or bring your own certificate: `TLS_CERT`/`TLS_KEY` in `/etc/immich/nginx
 then `sudo immich-nginx enable`. The site proxies websockets, passes uploads of any size
 straight through, redirects HTTP to HTTPS and sends HSTS; `enable` refuses a missing,
 expired or mismatched certificate and never overwrites a site file it did not write.
+
+Before `setup-tls`, check `/etc/immich/nginx.env` (written once, never changed by upgrades):
+
+| Setting | Default | Change it when |
+|---|---|---|
+| `SERVER_NAME` | empty | always, or pass `--name` to `setup-tls`, which writes it |
+| `LISTEN_HTTPS`, `LISTEN_HTTP` | `443`, `80` (every address) | the machine has more than one network (a router above all): use the LAN address, e.g. `192.168.1.2:443`; empty `LISTEN_HTTP` means no redirect |
+| `TLS_CERT`, `TLS_KEY` | `/etc/immich/tls/…` | you bring your own certificate (then `enable` instead of `setup-tls`) |
+| `HSTS_MAX_AGE`, `MAX_BODY` | one year, `50000M` | rarely |
+
+A site named `immich` that you wrote yourself is never overwritten: move
+`/etc/nginx/sites-available/immich` and its link in `sites-enabled` aside first. Running
+`setup-tls` again without `--timer` does not turn an enabled timer off:
+`sudo systemctl disable --now immich-tls-renew.timer`. Set Administration → Settings → Server →
+External domain to the HTTPS address so shared links use it.
 
 Settings: `immich.env` is written once and never changed by upgrades (not a conffile, so
 an upgrade never stops to ask about it). Each upgrade warns about `IMMICH_*`, `DB_*` and

@@ -132,6 +132,11 @@ HTTPS (nginx)
   run `sudo immich-nginx enable`. `sudo immich-nginx status` shows the
   site, the certificate's expiry and the renewal. See immich-nginx(8).
 
+  On a machine with more than one network (a router above all), set
+  LISTEN_HTTPS and LISTEN_HTTP in nginx.env to the LAN address, e.g.
+  192.168.1.2:443 and 192.168.1.2:80: the defaults (443, 80) mean every
+  address.
+
   The site proxies websockets, lets uploads of any size go straight
   through to Immich, redirects HTTP to HTTPS and sends HSTS for a year.
   It is written again from the new template on every upgrade while
