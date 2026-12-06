@@ -3,6 +3,11 @@
 # build. The last two groups cover the package's own maintainer scripts and unit, each for the
 # reason given above it.
 
+# Private package, not uploaded to Debian; there is no ITP bug. Lintian only checks this on the
+# first revision (a single changelog entry, as in every new build workspace), so the override is
+# unused on later revisions; it must stay.
+immich: initial-upload-closes-no-bugs
+
 # Private add-on package: the whole self-contained application lives under /opt/immich by design.
 immich: dir-or-file-in-opt *[opt/immich/*]
 
