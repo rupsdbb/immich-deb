@@ -30,16 +30,26 @@ case "$1" in
             : > /var/lib/immich/hardware-groups
         fi
 
-        install -d -o root -g immich -m 0750 /opt/immich/config
-        install -d -o immich -g immich -m 0750 /opt/immich/logs
+        install -d -o root -g immich -m 0750 /etc/immich
+        # preinst's settings move (from /opt/immich/config) is final once configure runs.
+        rm -f /var/lib/immich/config-moved
+        # /opt/immich/logs, created by earlier revisions, was never written to (Immich logs to
+        # the journal): removed if empty; one that holds files is left alone.
+        if [ -d /opt/immich/logs ] && ! rmdir /opt/immich/logs 2>/dev/null; then
+            echo "immich: /opt/immich/logs is no longer used; it is not empty, so it was left in place" >&2
+        fi
+        # Settings of the HTTPS site (immich-nginx): written once, never changed afterwards.
+        if [ ! -e /etc/immich/nginx.env ]; then
+            install -o root -g root -m 0644 /usr/share/immich/nginx.env /etc/immich/nginx.env
+        fi
         # The media directory is created on first installation only ($2 is empty): an
         # existing one (a mount, a symlink, permissions the administrator chose) is never
         # changed, and a missing one later is a disk that is not mounted, which must not be
         # replaced by an empty directory on the root filesystem.
-        # Immich's media directory: IMMICH_MEDIA_LOCATION in immich.env (default /data/immich).
-        media=$(sed -n 's/^IMMICH_MEDIA_LOCATION=//p' /opt/immich/config/immich.env 2>/dev/null | tail -n 1 |
+        # Immich's media directory: IMMICH_MEDIA_LOCATION in immich.env (default /var/lib/immich/media).
+        media=$(sed -n 's/^IMMICH_MEDIA_LOCATION=//p' /etc/immich/immich.env 2>/dev/null | tail -n 1 |
             sed -e "s/^[\"']//" -e "s/[\"']\$//")
-        case $media in /*) ;; *) media=/data/immich ;; esac
+        case $media in /*) ;; *) media=/var/lib/immich/media ;; esac
         if [ ! -e "$media" ]; then
             if [ -z "$2" ]; then
                 install -d -o immich -g immich -m 0750 "$media"
@@ -49,13 +59,14 @@ case "$1" in
         elif ! runuser -u immich -- test -w "$media"; then
             echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
         fi
-        # The service sandbox (ProtectSystem=strict) allows writes to /data/immich only. A media
+        # The service sandbox (ProtectSystem=strict) allows writes to /var/lib/immich/media (and
+        # /data/immich, the default of earlier revisions) only. A media
         # directory elsewhere needs a ReadWritePaths= drop-in. postinst writes media-location.conf
         # once, when no drop-in covers it yet; an existing media-location.conf is the
         # administrator's and is never rewritten (removed on purge only if still unchanged).
         dropins=/etc/systemd/system/immich.service.d
         case $media in
-            /data/immich | /data/immich/*) ;;
+            /var/lib/immich/media | /var/lib/immich/media/* | /data/immich | /data/immich/*) ;;
             *)
                 # Covered: the media directory, or a parent, is an entry of an active (not
                 # commented) ReadWritePaths= line in some drop-in.
@@ -89,7 +100,7 @@ case "$1" in
                     esc=$(printf '%s' "$media" | sed 's/%/%%/g')
                     cat > "$dropins/media-location.conf" <<EOF
 # Created by the immich package because IMMICH_MEDIA_LOCATION ($media) is outside
-# /data/immich, the only media path immich.service's sandbox allows writes to.
+# the media paths immich.service's sandbox allows writes to.
 [Service]
 ReadWritePaths="-$esc"
 EOF
@@ -98,12 +109,12 @@ EOF
                 ;;
         esac
 
-        /usr/lib/immich/postgresql-setup
+        /usr/libexec/immich/postgresql-setup
         # What preinst deferred because PostgreSQL was not running (downgrade check and
         # pre-upgrade dump). It must be done before Immich starts and migrates the database:
         # if it fails, stop here (Immich stays runtime-masked, the marker stays).
         if [ -f /var/lib/immich/pending-dump ]; then
-            if ! /usr/lib/immich/pre-upgrade-dump "$(cat /var/lib/immich/pending-dump)"; then
+            if ! /usr/libexec/immich/pre-upgrade-dump "$(cat /var/lib/immich/pending-dump)"; then
                 echo "immich: Immich stays stopped until this is fixed (see above); then run: sudo dpkg --configure -a" >&2
                 exit 1
             fi
@@ -111,7 +122,7 @@ EOF
         fi
         # Extensions updated by their own packages since the last configure (Immich is
         # still stopped here during an upgrade).
-        /usr/lib/immich/db-extensions
+        /usr/libexec/immich/db-extensions
 
         # preinst masked it (see there). Lift that first: enabling a masked unit fails (on a
         # first installation it would then stay disabled for good), and a start attempt
@@ -143,7 +154,13 @@ EOF
         rm -f /run/immich-service-was-active
 
         # One-time package defaults (OCR off); never fails the installation.
-        /usr/lib/immich/apply-defaults || true
+        /usr/libexec/immich/apply-defaults || true
+
+        # An enabled HTTPS site is written again from this version's template (a site that
+        # is not enabled, or not written by immich-nginx, is left alone); never fails.
+        immich-nginx refresh || true
+        # Warn about settings in immich.env that this release does not know (never fails).
+        /usr/libexec/immich/check-settings --quiet || true
         ;;
 
     abort-upgrade|abort-remove|abort-deconfigure)
@@ -172,7 +189,7 @@ EOF
         # Another package (postgresql-17-vchord, postgresql-17-pgvector, ...) changed files
         # in the PostgreSQL extension directory: update the extensions in Immich's database
         # (stops and restarts Immich around it if an update is pending).
-        /usr/lib/immich/db-extensions
+        /usr/libexec/immich/db-extensions
         ;;
 esac
 

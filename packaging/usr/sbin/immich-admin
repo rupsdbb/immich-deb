@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Immich's administration commands, run the way immich.service runs Immich: as the immich
-# user, with the service's default settings and /opt/immich/config/immich.env.
+# user, with the service's default settings and /etc/immich/immich.env.
 #
 #   sudo immich-admin --help
 #   sudo immich-admin reset-admin-password
@@ -24,11 +24,11 @@ export NODE_ENV=production
 export IMMICH_BUILD_DATA=/opt/immich/build
 export PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/opt/immich/runtime/restic/bin:/usr/bin:/bin:/opt/immich/app/server/bin
 export IMMICH_MACHINE_LEARNING_ENABLED=false
-export IMMICH_MEDIA_LOCATION=/data/immich
+export IMMICH_MEDIA_LOCATION=/var/lib/immich/media
 
 # immich.env, read as systemd reads an EnvironmentFile (KEY=value lines, optional quotes,
 # # and ; comments); never run as shell code.
-env_file=/opt/immich/config/immich.env
+env_file=/etc/immich/immich.env
 if [ -r "$env_file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')

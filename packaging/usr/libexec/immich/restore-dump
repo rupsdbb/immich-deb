@@ -5,7 +5,7 @@
 # nightly backups (backups/immich-db-backup-*.sql.gz) are plain SQL and are restored through
 # Immich itself, not with this tool. Run as root:
 #
-#   /usr/lib/immich/restore-dump [--yes] <file.dump>
+#   /usr/libexec/immich/restore-dump [--yes] <file.dump>
 #
 # The database is dropped and recreated from the dump (pg_restore --create). Restoring
 # into the existing database instead (pg_restore --clean) only replaces the objects the

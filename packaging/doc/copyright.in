@@ -147,7 +147,7 @@ Comment: Third-party Rust crate notices for Immich native/native_core,
  copied unchanged from the Immich v@IMMICH_VERSION@ source tree.
 
 @ENDIF_NATIVE_CORE@
-Files: usr/lib/immich/* usr/lib/systemd/system/immich.service
+Files: usr/libexec/immich/* usr/lib/systemd/system/immich.service
  usr/share/lintian/overrides/immich usr/share/doc/immich/README.Debian
 Copyright: @COPYRIGHT_YEARS@ @MAINTAINER@
 License: GPL-3+

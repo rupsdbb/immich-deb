@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Shared by DEBIAN/preinst and the helpers in /usr/lib/immich (copied into each at build
+# Shared by DEBIAN/preinst and the helpers in /usr/libexec/immich (copied into each at build
 # time; preinst runs before the package's files are unpacked, so it cannot source a file).
 
 # Immich's database lives in Debian's PostgreSQL 17 "main" cluster. Name it for pg_wrapper
@@ -8,12 +8,15 @@
 PGCLUSTER=17/main
 export PGCLUSTER
 
-# Immich's media directory: IMMICH_MEDIA_LOCATION in immich.env (default /data/immich, the
+# Immich's media directory: IMMICH_MEDIA_LOCATION in immich.env (default /var/lib/immich/media, the
 # same default immich.service sets).
 immich_media() {
-    m=$(sed -n 's/^IMMICH_MEDIA_LOCATION=//p' /opt/immich/config/immich.env 2>/dev/null | tail -n 1 |
+    f=/etc/immich/immich.env
+    # (preinst dumps before it moves the settings out of /opt/immich/config)
+    [ -f "$f" ] || f=/opt/immich/config/immich.env
+    m=$(sed -n 's/^IMMICH_MEDIA_LOCATION=//p' "$f" 2>/dev/null | tail -n 1 |
         sed -e "s/^[\"']//" -e "s/[\"']\$//")
-    case $m in /*) ;; *) m=/data/immich ;; esac
+    case $m in /*) ;; *) m=/var/lib/immich/media ;; esac
     printf '%s\n' "$m"
 }
 
@@ -90,7 +93,7 @@ downgrade_refused() {
 immich: refusing to downgrade Immich from $_s_up to $_n_up.
   The database has been migrated by Immich $_s_up and older releases cannot use it.
   To go back, restore the dump taken before the upgrade with
-    sudo /usr/lib/immich/restore-dump $(immich_media)/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
+    sudo /usr/libexec/immich/restore-dump $(immich_media)/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
   (not with "pg_restore --clean", which leaves the newer release's tables behind), then
   install the older package with IMMICH_ALLOW_DOWNGRADE=1 set. If the package was removed,
   restore-dump went with it: README.Debian, "Upgrades and rollback", gives the manual steps.

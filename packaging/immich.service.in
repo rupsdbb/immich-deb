@@ -1,5 +1,6 @@
 [Unit]
 Description=Immich Photo and Video Management Server
+Documentation=https://immich.app/docs file:/usr/share/doc/immich/README.Debian
 Requires=postgresql@17-main.service valkey-server.service
 After=network.target postgresql@17-main.service valkey-server.service
 # A persistent failure (e.g. a database problem) stops after 10 attempts in 10 minutes and
@@ -25,8 +26,8 @@ Environment=PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/op
 # part of this package. Override in immich.env or in Administration -> Settings.
 Environment=IMMICH_MACHINE_LEARNING_ENABLED=false
 # Same default as the package's scripts (immich.env sets it; this only matters if removed there).
-Environment=IMMICH_MEDIA_LOCATION=/data/immich
-EnvironmentFile=-/opt/immich/config/immich.env
+Environment=IMMICH_MEDIA_LOCATION=/var/lib/immich/media
+EnvironmentFile=-/etc/immich/immich.env
 
 ExecStart=/opt/immich/app/server/bin/start.sh
 
@@ -35,7 +36,8 @@ RestartSec=5
 TimeoutStopSec=30
 UMask=0027
 
-# Sandbox. The filesystem is read-only for Immich except its media directory and its logs.
+# Sandbox. The filesystem is read-only for Immich except its media directory (it logs to the
+# journal).
 # A media directory elsewhere (IMMICH_MEDIA_LOCATION) needs a drop-in, which postinst creates
 # when it finds one not covered (see README.Debian, "Sandbox"):
 #   /etc/systemd/system/immich.service.d/media-location.conf
@@ -43,7 +45,8 @@ UMask=0027
 #     ReadWritePaths="-/srv/photos"
 # External libraries are read-only to Immich; outside /home and /root nothing more is needed.
 ProtectSystem=strict
-ReadWritePaths=-/data/immich /opt/immich/logs
+# /data/immich: the default media directory of earlier revisions of this package.
+ReadWritePaths=-/var/lib/immich/media -/data/immich
 ProtectHome=read-only
 PrivateTmp=yes
 NoNewPrivileges=yes

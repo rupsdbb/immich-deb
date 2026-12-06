@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# List settings in /etc/immich/immich.env that this Immich release does not know
+# (renamed or retired upstream, or misspelt): Immich ignores them silently.
+#
+# Only Immich's own names are checked (IMMICH_*, DB_*, REDIS_*); other variables (TZ,
+# NODE_OPTIONS, proxies, ...) belong to the system or the runtime and are left alone. The
+# known names come from the installed release itself (/usr/share/immich/known-settings,
+# written by the package build from Immich's environment schema, the names its server reads
+# and those of its start script). Run as root; the package runs it on every upgrade.
+#
+#   /usr/libexec/immich/check-settings [--quiet]
+#
+# Exit status: 0 all known, 1 unknown settings found, 2 cannot check.
+ENV=/etc/immich/immich.env
+KNOWN=/usr/share/immich/known-settings
+[ -r "$KNOWN" ] || { echo "check-settings: $KNOWN missing" >&2; exit 2; }
+[ -r "$ENV" ] || { echo "check-settings: cannot read $ENV (run as root)" >&2; exit 2; }
+unknown=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(\(IMMICH\|DB\|REDIS\)_[A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$ENV" |
+    sort -u | while read -r k; do grep -qx "$k" "$KNOWN" || printf '%s\n' "$k"; done)
+if [ -z "$unknown" ]; then
+    [ "${1:-}" = --quiet ] || echo "check-settings: every Immich setting in $ENV is known to this release"
+    exit 0
+fi
+version=$(dpkg-query -W -f='${Version}' immich 2>/dev/null)
+echo "immich: $ENV has settings that Immich ${version:+$version }does not know; they are ignored:" >&2
+printf '%s\n' "$unknown" | sed 's/^/  /' >&2
+echo "  (renamed or retired upstream, or misspelt: see the release notes and https://immich.app/docs/install/environment-variables)" >&2
+exit 1

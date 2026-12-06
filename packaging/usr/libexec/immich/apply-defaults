@@ -12,7 +12,7 @@ set -eu
 PGCLUSTER=17/main
 export PGCLUSTER
 
-MARKER=/opt/immich/config/.package-defaults-v1
+MARKER=/etc/immich/.package-defaults-v1
 [ -f "$MARKER" ] && exit 0
 
 log() { printf 'immich-apply-defaults: %s\n' "$*"; }

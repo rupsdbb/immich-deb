@@ -352,19 +352,21 @@ sheet of its own, without bundling PatternFly.
 extensions, VectorChord added to `shared_preload_libraries` in `conf.d/immich-vchord.conf`,
 merged with any libraries already listed, and PostgreSQL restarted once) in Debian's
 PostgreSQL 17 `main` cluster, and starts `immich.service` on port 2283. Photos and videos go
-to `/data/immich` (created on the first installation only; later upgrades never change its
-owner, permissions or mount), settings to `/opt/immich/config/immich.env`, logs to the
+to `/var/lib/immich/media` (`IMMICH_MEDIA_LOCATION` in `immich.env`; created on the first
+installation only; later upgrades never change its owner, permissions or mount; installations
+from earlier revisions keep `/data/immich`, which their `immich.env` names), settings to `/etc/immich/immich.env` (older revisions used
+`/opt/immich/config`; the upgrade moves the folder there), logs to the
 journal (`journalctl -u immich`). `pigz` is recommended (installed by default): Immich's own
 nightly database backups use it for faster compression when it is present. When PostgreSQL
 or Valkey restarts, including during their own package updates and unattended security
 updates, Immich follows: it stops with them and starts again with them. `apt remove` stops
-Immich and keeps everything else; `apt purge` also keeps `/data/immich`, the configuration
+Immich and keeps everything else; `apt purge` also keeps the media directory, the configuration
 and the database, which hold your library (installing again later checks and dumps that
 database like an upgrade, using the release Immich recorded in it). The package always uses
 the PostgreSQL 17 `main` cluster, also when an older cluster from a Debian 12 upgrade is
 still present, and writes that cluster's port into `immich.env`. Immich runs in a systemd
-sandbox (read-only filesystem except the media directory and its logs, no capabilities,
-system-call filter; a media directory outside `/data/immich` gets a `ReadWritePaths` drop-in
+sandbox (read-only filesystem except the media directory, no capabilities,
+system-call filter; a media directory outside `/var/lib/immich/media` and `/data/immich` gets a `ReadWritePaths` drop-in
 from postinst), and the bundled ImageMagick uses Immich's hardened `policy.xml`, so an uploaded
 file cannot make it run programs or fetch URLs. Machine learning, the sandbox, upgrades and
 rollback: `/usr/share/doc/immich/README.Debian`.
@@ -375,6 +377,30 @@ login on or off, maintenance mode) run with `sudo immich-admin <command>`; `sudo
 `render` and `video` groups at installation, so hardware transcoding (VAAPI, Quick Sync) needs
 no manual `adduser`. As in Immich's Docker image, the server runs on the mimalloc allocator
 (`libmimalloc3`, a dependency) and sizes Node's thread pool to the CPU count.
+
+HTTPS: Immich listens on port 2283 without TLS. With nginx installed (`Suggests`, so it is
+never pulled in by an upgrade), one command issues a certificate from a CA your devices
+already trust, such as mkcert's, and enables an nginx site for it:
+
+```sh
+sudo apt install nginx
+sudo immich-nginx setup-tls --name photos.home \
+    --ca "$(mkcert -CAROOT)/rootCA.pem" --ca-key "$(mkcert -CAROOT)/rootCA-key.pem"
+```
+
+`--name` is the host name or IPv4 address you open Immich with. Renewal is manual
+(`sudo immich-nginx renew`, before the 397 days run out) unless you add `--timer` for a daily
+timer. Or bring your own certificate: `TLS_CERT`/`TLS_KEY` in `/etc/immich/nginx.env`,
+then `sudo immich-nginx enable`. The site proxies websockets, passes uploads of any size
+straight through, redirects HTTP to HTTPS and sends HSTS; `enable` refuses a missing,
+expired or mismatched certificate and never overwrites a site file it did not write.
+
+Settings: `immich.env` is written once and never changed by upgrades (not a conffile, so
+an upgrade never stops to ask about it). Each upgrade warns about `IMMICH_*`, `DB_*` and
+`REDIS_*` settings in it that the new release does not know (renamed, retired or misspelt;
+Immich ignores them silently); `sudo /usr/libexec/immich/check-settings` checks by hand. The
+build takes the known names from the release itself (its environment schema, the variables
+its server and start script read) and stops if that schema moves.
 
 ## Signing key
 
@@ -420,7 +446,7 @@ packaging rebuilds count as versions too (3.4.2-5 and 3.4.2-6 are two).
 | **Network** | Connect and stall timeouts for every download; downloads, git and `pnpm install` are retried. Every completed component has a `.done` marker, so a re-run resumes; unpacked tools and FFmpeg record the URL and checksum they came from and are unpacked again if a pin changes them under the same version. |
 | **Smoke test** (`lib/smoke-test.sh`) | The staged tree is mounted at `/opt/immich` in a private namespace and checked: every ELF object resolves its libraries; node, ffmpeg, ffprobe, vips and (when bundled) restic run; sharp uses the bundled libvips with HEIF, JPEG XL and ImageMagick; a real HEVC HEIC decodes; AVIF/JXL/JPEG/WebP round-trip; ImageMagick refuses an MVG file (Immich's hardened `policy.xml` is in effect); exiftool runs; `build/build-lock.json` names the ImageMagick version (Immich's About dialog reads the image library versions from it, as the package has no `magick` command); the server's module graph imports; the CLI runs; web UI, geodata and core plugin are present. |
 | **Lintian** | Any error or warning fails the build (changelog lines over 80 characters are caught right after the changelog is written, before the slow Lintian run). `state/` is only updated after every check passes. |
-| **Upgrades (in the package)** | Immich migrates its schema in one transaction at start. Before every upgrade to a different Immich release (also when installing over a removed, not purged, older version) the package dumps the database to `/data/immich/backups/pre-upgrade/` (under `IMMICH_MEDIA_LOCATION` if the media directory was moved; newest 5 kept; revision-only upgrades and reinstalls take none) and refuses to install an older Immich release; reinstalling after `apt purge` (which keeps the database) is checked the same way, against the release Immich recorded in the database. No dump is written into a missing or empty media directory (a disk that is not mounted): the upgrade stops instead, and the media directory itself is only ever created on the first installation. If PostgreSQL is down at that moment (upgraded in the same apt run), the dump is deferred to the package's configuration, still before Immich starts; from the unpacking of the new version until it is configured, Immich is runtime-masked, so a PostgreSQL start in between cannot run the new release early. `Depends` pins VectorChord/pgvector to the ranges Immich accepts (each semver operator translated for Debian revisions; anything else, such as `^`, stops the build); when an extension package changes, a dpkg trigger dumps the database (rotated separately, so extension dumps never push out the release-upgrade dump a rollback needs) and updates the extension as the postgres superuser (stopping and masking Immich while it restarts PostgreSQL, and starting Immich again even if the update fails). `immich.service` requires PostgreSQL and Valkey and is wanted by both, so it stops and starts with them. If an upgrade or removal is refused or fails, the installed version starts Immich again, unless its own deferred dump is still pending. A persistently failing service stops after 10 attempts in 10 minutes instead of restarting forever (`systemctl reset-failed immich && systemctl start immich` once the cause is fixed). `postgresql-17` is a direct dependency. Rollback: `/usr/lib/immich/restore-dump <dump>` takes a safety dump of the current database (if that fails, nothing changes and Immich is put back as it was), then drops and recreates the database from a dump (a plain `pg_restore --clean` would leave the newer release's tables behind and break the next upgrade) and leaves Immich masked, so a PostgreSQL restart cannot start the newer release on the restored database; then install the older version and unmask; steps in `README.Debian`. |
+| **Upgrades (in the package)** | Immich migrates its schema in one transaction at start. Before every upgrade to a different Immich release (also when installing over a removed, not purged, older version) the package dumps the database to `<media>/backups/pre-upgrade/` (`/var/lib/immich/media` by default) (under `IMMICH_MEDIA_LOCATION` if the media directory was moved; newest 5 kept; revision-only upgrades and reinstalls take none) and refuses to install an older Immich release; reinstalling after `apt purge` (which keeps the database) is checked the same way, against the release Immich recorded in the database. No dump is written into a missing or empty media directory (a disk that is not mounted): the upgrade stops instead, and the media directory itself is only ever created on the first installation. If PostgreSQL is down at that moment (upgraded in the same apt run), the dump is deferred to the package's configuration, still before Immich starts; from the unpacking of the new version until it is configured, Immich is runtime-masked, so a PostgreSQL start in between cannot run the new release early. `Depends` pins VectorChord/pgvector to the ranges Immich accepts (each semver operator translated for Debian revisions; anything else, such as `^`, stops the build); when an extension package changes, a dpkg trigger dumps the database (rotated separately, so extension dumps never push out the release-upgrade dump a rollback needs) and updates the extension as the postgres superuser (stopping and masking Immich while it restarts PostgreSQL, and starting Immich again even if the update fails). `immich.service` requires PostgreSQL and Valkey and is wanted by both, so it stops and starts with them. If an upgrade or removal is refused or fails, the installed version starts Immich again, unless its own deferred dump is still pending. A persistently failing service stops after 10 attempts in 10 minutes instead of restarting forever (`systemctl reset-failed immich && systemctl start immich` once the cause is fixed). `postgresql-17` is a direct dependency. Rollback: `/usr/libexec/immich/restore-dump <dump>` takes a safety dump of the current database (if that fails, nothing changes and Immich is put back as it was), then drops and recreates the database from a dump (a plain `pg_restore --clean` would leave the newer release's tables behind and break the next upgrade) and leaves Immich masked, so a PostgreSQL restart cannot start the newer release on the restored database; then install the older version and unmask; steps in `README.Debian`. |
 | **Licence checks** | Stops if the Immich licence field, the restic/restic-proxy licences (when FUTO Backups is present), or Jellyfin's fdk-aac pin change, if a release depends on a `@futo-org` package without shipping the restic images (or ships only one of them), or if a template placeholder cannot be filled. `native_core/NOTICES` is copied into the package when the release has it. |
 | **Publishing** (`publish-immich-deb.sh`) | Publishes only packages that passed the build's checks: the build writes `<deb>.sha256` after the smoke test and Lintian, and a `.deb` without it (a failed build's leftover in `out/.incoming/`, or one copied alone) is refused unless `--unchecked` is given; one whose checksum does not match is always refused. Mirrored packages (VectorChord) are exempt, as they are verified against the mirror's pinned key. Every `.deb` must read back completely and have an indexed architecture; a pool file is never silently replaced (`--replace`). New indexes are built and signed in a work directory and verified against apt's keyring before anything in the repository changes, nothing changes if a check fails; files are then put in place with the signed `Release` last, so an interrupted publish leaves clients seeing the previous state. It also refuses a repository in which no VectorChord satisfies the newest `immich`'s dependency. |
 | **Automatic builds** (`watch-immich-releases.sh`) | Never publishes. Builds a new release once (a failure or a drift stop is not repeated daily), leaves a workspace that another build is using alone, refuses build options that need a person (`--revision`, `--accept-upstream`, `--clean`, `--check`) and `--workspace` after `--`, and keeps unattended builds from filling the disk (`--prune 2`). `tests/watch-test.sh` checks these rules offline. |
@@ -448,8 +474,10 @@ lib/debdiff.py            package comparison
 lib/mirror.py             verified copy of packages from another signed APT repository
 lib/prune.sh              workspace bookkeeping for --prune
 lib/js-license-inventory.mjs  per-package JavaScript licence list
-packaging/                DEBIAN scripts, systemd unit, helpers, immich-admin and its man page,
-                          doc templates (@PLACEHOLDERS@)
+packaging/                DEBIAN scripts, systemd units, helpers, immich-admin, immich-nginx
+                          (with its site template and settings), man pages, doc templates
+tests/nginx-test.sh       HTTPS site, setup-tls, renewal and the settings check on an
+                          installed package (test machine only)
 upstream-reviewed/        reviewed upstream recipes (AGPL-3.0, see its NOTICE)
 ```
 

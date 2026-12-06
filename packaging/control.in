@@ -6,6 +6,7 @@ Architecture: @DEB_ARCH@
 Installed-Size: @INSTALLED_SIZE@
 Depends: @DEPENDS@
 Recommends: pigz
+Suggests: nginx, openssl
 Maintainer: @MAINTAINER@
 Homepage: https://immich.app
 Description: Self-hosted photo and video management server

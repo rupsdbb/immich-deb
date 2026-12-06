@@ -1,0 +1,23 @@
+[Unit]
+Description=Renew Immich's TLS certificate (immich-nginx renew)
+Documentation=file:/usr/share/doc/immich/README.Debian
+After=nginx.service
+# Only once setup-tls has issued a certificate.
+ConditionPathExists=/etc/immich/tls/renew.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/immich-nginx renew
+# Writes only the certificate and the nginx site; reads the CA key wherever it is (also
+# below /home, e.g. mkcert's CAROOT), and reloads nginx.
+ProtectSystem=strict
+ReadWritePaths=/etc/immich/tls /etc/nginx/sites-available /etc/nginx/sites-enabled
+ReadWritePaths=-/var/log/nginx -/var/lib/nginx -/run/nginx.pid
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

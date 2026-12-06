@@ -1,0 +1,341 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Manage the HTTPS site (nginx) of the immich package.
+#
+#   immich-nginx enable    write /etc/nginx/sites-available/immich from
+#                          /etc/immich/nginx.env and enable it (again after a change)
+#   immich-nginx disable   disable the site (the file stays)
+#   immich-nginx status    show whether it is enabled, its settings and the certificate
+#   immich-nginx setup-tls --ca CA.pem --ca-key CA-key.pem [--name NAME] [--timer] [--force]
+#                          issue a certificate for NAME (a host name or an IPv4 address;
+#                          default: SERVER_NAME in nginx.env) signed by an existing CA (e.g.
+#                          mkcert's rootCA.pem / rootCA-key.pem, see `mkcert -CAROOT`), store
+#                          it in /etc/immich/tls and enable the site. --timer also
+#                          enables the daily renewal timer (off by default: then run renew
+#                          yourself before it expires)
+#   immich-nginx renew [--force]
+#                          reissue that certificate when it expires within RENEW_BEFORE days
+#                          (30), from the same CA (what immich-tls-renew.timer runs)
+#
+# enable refuses, and leaves nginx as it was, when: the settings are invalid; the certificate
+# or key is missing, does not match the key, or is not valid for SERVER_NAME; the site file
+# exists but was not written by this tool; or nginx -t rejects the result.
+set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true   # "&" in a value must stay literal
+NAME=immich
+SETTINGS=/etc/immich/nginx.env
+IMMICH_ENV=/etc/immich/immich.env
+TEMPLATE=/usr/share/immich/nginx-site.conf.in
+SITE=/etc/nginx/sites-available/$NAME
+LINK=/etc/nginx/sites-enabled/$NAME
+MARK="# Written by immich-nginx (immich package)"
+QUIET=${IMMICH_NGINX_QUIET:-0}
+die() { echo "immich-nginx: $*" >&2; exit 1; }
+say() { [ "$QUIET" = 1 ] || echo "$*"; }
+usage() { awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit "${1:-0}"; }
+TLS_DIR=/etc/immich/tls
+RENEW_CONF=$TLS_DIR/renew.env
+ISSUED_MARK=$TLS_DIR/.issued-by-immich-nginx
+DEF_CERT=$TLS_DIR/fullchain.pem
+DEF_KEY=$TLS_DIR/privkey.pem
+
+get() {  # get FILE KEY: last KEY=value, quotes stripped (files are data, never sourced)
+    sed -n "s/^[[:space:]]*$2=//p" "$1" 2>/dev/null | tail -n 1 | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']\$//"
+}
+timer_on() { systemctl is-enabled --quiet immich-tls-renew.timer 2>/dev/null; }
+set_kv() {  # set_kv FILE KEY VALUE: replace the KEY= line, or append one (VALUE validated by callers)
+    if grep -q "^[[:space:]]*$2=" "$1"; then sed -i "s|^[[:space:]]*$2=.*|$2=$3|" "$1"; else printf '%s=%s\n' "$2" "$3" >> "$1"; fi
+}
+is_ipv4() {  # dotted quad, no leading zeros
+    local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    [[ $1 =~ ^$o\.$o\.$o\.$o$ ]]
+}
+ours() { [ -f "$SITE" ] && head -n 1 "$SITE" | grep -qF "$MARK"; }
+nginx_reload() {
+    if systemctl is-active --quiet nginx 2>/dev/null; then systemctl reload nginx
+    else say "nginx is not running: the site takes effect when it starts"; fi
+}
+
+need_root() {  # the settings and keys in /etc/immich are readable by root only
+    [ "$(id -u)" = 0 ] || die "run as root: sudo immich-nginx ${CMD:-$1}"
+}
+
+load() {
+    [ -r "$(dirname "$SETTINGS")" ] && [ -x "$(dirname "$SETTINGS")" ] \
+        || die "cannot read $(dirname "$SETTINGS") (root only): run with sudo"
+    [ -f "$SETTINGS" ] || die "$SETTINGS is missing (reinstall the package, or copy /usr/share/immich/nginx.env)"
+    SERVER_NAME=$(get "$SETTINGS" SERVER_NAME)
+    [ -n "$SERVER_NAME" ] || die "SERVER_NAME is empty in $SETTINGS: set it (or use setup-tls --name NAME)"
+    [[ $SERVER_NAME =~ ^[A-Za-z0-9.-]+( [A-Za-z0-9.-]+)*$ ]] || die "bad SERVER_NAME '$SERVER_NAME'"
+    LISTEN_HTTPS=$(get "$SETTINGS" LISTEN_HTTPS); LISTEN_HTTP=$(get "$SETTINGS" LISTEN_HTTP)
+    local l
+    [ -n "$LISTEN_HTTPS" ] || die "LISTEN_HTTPS is empty"
+    for l in ${LISTEN_HTTPS//,/ } ${LISTEN_HTTP//,/ }; do
+        [[ $l =~ ^[][A-Za-z0-9.:]+$ ]] || die "bad listen value '$l'"
+    done
+    TLS_CERT=$(get "$SETTINGS" TLS_CERT); TLS_KEY=$(get "$SETTINGS" TLS_KEY)
+    for f in "$TLS_CERT" "$TLS_KEY"; do
+        [[ $f =~ ^/[A-Za-z0-9._/-]+$ ]] || die "bad certificate path '$f'"
+    done
+    HSTS_MAX_AGE=$(get "$SETTINGS" HSTS_MAX_AGE); HSTS_MAX_AGE=${HSTS_MAX_AGE:-0}
+    [[ $HSTS_MAX_AGE =~ ^[0-9]+$ ]] || die "bad HSTS_MAX_AGE '$HSTS_MAX_AGE'"
+    MAX_BODY=$(get "$SETTINGS" MAX_BODY); MAX_BODY=${MAX_BODY:-50000M}
+    [[ $MAX_BODY =~ ^[0-9]+[kKmMgG]?$ ]] || die "bad MAX_BODY '$MAX_BODY'"
+    # upstream: where immich.service listens (IMMICH_HOST/IMMICH_PORT in immich.env; Immich's
+    # defaults: every address, port 2283). Every address includes the loopback one.
+    local addr port
+    addr=$(get "$IMMICH_ENV" IMMICH_HOST); port=$(get "$IMMICH_ENV" IMMICH_PORT)
+    port=${port:-2283}
+    [[ $port =~ ^[0-9]+$ ]] || die "bad IMMICH_PORT '$port' in $IMMICH_ENV"
+    DIRECT=0
+    case $addr in
+        '' | 0.0.0.0 | :: | '[::]') addr=127.0.0.1; DIRECT=1 ;;
+        ::1) addr='[::1]' ;;
+        *:*) [[ $addr == \[* ]] || addr="[$addr]" ;;
+    esac
+    [[ $addr =~ ^[][A-Za-z0-9.:]+$ ]] || die "bad IMMICH_HOST '$addr' in $IMMICH_ENV"
+    UPSTREAM=$addr:$port
+}
+
+check_cert() {
+    [ -f "$TLS_CERT" ] || die "certificate $TLS_CERT not found (TLS_CERT in $SETTINGS)"
+    [ -f "$TLS_KEY" ] || die "private key $TLS_KEY not found (TLS_KEY in $SETTINGS)"
+    command -v openssl >/dev/null || { echo "immich-nginx: warning: openssl missing, certificate not checked" >&2; return 0; }
+    openssl x509 -in "$TLS_CERT" -noout 2>/dev/null || die "$TLS_CERT is not a PEM certificate"
+    [ "$(openssl x509 -in "$TLS_CERT" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$TLS_KEY" -pubout 2>/dev/null)" ] \
+        || die "$TLS_KEY is not the key of $TLS_CERT"
+    local n
+    for n in $SERVER_NAME; do
+        if is_ipv4 "$n"; then
+            openssl x509 -in "$TLS_CERT" -noout -checkip "$n" 2>/dev/null | grep -q 'does match'
+        else
+            openssl x509 -in "$TLS_CERT" -noout -checkhost "$n" 2>/dev/null | grep -q 'does match'
+        fi || die "$TLS_CERT is not valid for $n (browsers and the Immich app would refuse it)"
+    done
+    openssl x509 -in "$TLS_CERT" -noout -checkend 0 >/dev/null 2>&1 || die "$TLS_CERT has expired"
+    openssl x509 -in "$TLS_CERT" -noout -checkend $((30 * 86400)) >/dev/null 2>&1 \
+        || echo "immich-nginx: warning: $TLS_CERT expires within 30 days" >&2
+}
+
+render() {
+    local t l https='' http='' hsts='' redirect=''
+    t=$(cat "$TEMPLATE")
+    for l in ${LISTEN_HTTPS//,/ }; do https+="    listen $l ssl;"$'\n'; done
+    https=${https%$'\n'}
+    [ "$HSTS_MAX_AGE" = 0 ] || hsts="    add_header Strict-Transport-Security \"max-age=$HSTS_MAX_AGE\" always;"
+    if [ -n "$LISTEN_HTTP" ]; then
+        for l in ${LISTEN_HTTP//,/ }; do http+="    listen $l;"$'\n'; done
+        redirect=$'\n'"server {"$'\n'"$http    server_name $SERVER_NAME;"$'\n'"    return 301 https://\$host\$request_uri;"$'\n'"}"
+    fi
+    t=${t//%LISTEN_HTTPS%/$https}; t=${t//%SERVER_NAME%/$SERVER_NAME}
+    t=${t//%TLS_CERT%/$TLS_CERT}; t=${t//%TLS_KEY%/$TLS_KEY}
+    t=${t//%MAX_BODY%/$MAX_BODY}; t=${t//%HSTS%/$hsts}
+    t=${t//%UPSTREAM%/$UPSTREAM}; t=${t//%REDIRECT%/$redirect}
+    ! grep -q '%[A-Z_]*%' <<<"$t" || die "template placeholder left unreplaced"
+    printf '%s\n' "$t"
+}
+
+enable() {
+    need_root
+    [ -d /etc/nginx/sites-available ] && command -v nginx >/dev/null || die "nginx is not installed (apt install nginx)"
+    load; check_cert
+    if [ -e "$SITE" ] && ! ours; then
+        die "$SITE exists but was not written by immich-nginx; move it away first (it is left as it is)"
+    fi
+    [ ! -e "$LINK" ] || [ -L "$LINK" ] || die "$LINK is not a symlink; move it away first"
+    local tmp backup='' had_link=0
+    tmp=$(mktemp "$SITE.XXXXXX")
+    render > "$tmp"; chmod 0644 "$tmp"
+    if [ -f "$SITE" ]; then backup=$(mktemp "$SITE.old.XXXXXX"); cp -p "$SITE" "$backup"; fi
+    [ -L "$LINK" ] && had_link=1
+    mv -f "$tmp" "$SITE"
+    ln -sfn "../sites-available/$NAME" "$LINK"
+    if ! out=$(nginx -t 2>&1); then
+        if [ -n "$backup" ]; then mv -f "$backup" "$SITE"; else rm -f "$SITE"; fi
+        [ "$had_link" = 1 ] || rm -f "$LINK"
+        die "nginx rejected the site; the previous state is restored:
+$out"
+    fi
+    [ -z "$backup" ] || rm -f "$backup"
+    nginx_reload
+    say "enabled https://${SERVER_NAME%% *}/ -> http://$UPSTREAM ($SITE)"
+}
+
+disable() {
+    need_root
+    if [ -L "$LINK" ]; then
+        ours || die "$SITE was not written by immich-nginx; leaving $LINK alone"
+        rm -f "$LINK"
+        if nginx -t >/dev/null 2>&1; then nginx_reload; fi
+        say "disabled ($SITE kept)"
+    else
+        say "not enabled"
+    fi
+}
+
+# ---------------------------------------------------------------- certificates from your CA
+check_ca() {  # check_ca CA KEY: a CA certificate, the key is its key, valid for DAYS more
+    local ca=$1 key=$2
+    command -v openssl >/dev/null || die "openssl is not installed (apt install openssl)"
+    [ -f "$ca" ] || die "CA certificate $ca not found"
+    [ -r "$key" ] && [ -f "$key" ] || die "CA key $key not found or not readable"
+    openssl x509 -in "$ca" -noout 2>/dev/null || die "$ca is not a PEM certificate"
+    openssl x509 -in "$ca" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE' \
+        || die "$ca is not a CA certificate (basicConstraints CA:TRUE)"
+    [ "$(openssl x509 -in "$ca" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$key" -pubout 2>/dev/null)" ] \
+        || die "$key is not the key of $ca"
+    openssl x509 -in "$ca" -noout -checkend $((DAYS * 86400)) >/dev/null 2>&1 \
+        || die "$ca expires within $DAYS days: a certificate from it would outlive it"
+}
+
+issue() {  # issue NAME CA KEY: new key + certificate into TLS_DIR (atomically, old kept on failure)
+    local name=$1 ca=$2 cakey=$3 w
+    install -d -o root -g root -m 0750 "$TLS_DIR"
+    rm -rf "$TLS_DIR"/.new.*     # left by an interrupted run
+    w=$(mktemp -d "$TLS_DIR/.new.XXXXXX")
+    printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature,keyEncipherment" \
+        "extendedKeyUsage=serverAuth" "subjectAltName=$(if is_ipv4 "$name"; then echo "IP:$name"; else echo "DNS:$name"; fi)" \
+        "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid,issuer" > "$w/ext.cnf"
+    if ! ( umask 077 &&
+           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$w/privkey.pem" 2>"$w/err" &&
+           openssl req -new -key "$w/privkey.pem" -subj "/O=immich-nginx/CN=$name" -out "$w/req.csr" 2>"$w/err" &&
+           openssl x509 -req -in "$w/req.csr" -CA "$ca" -CAkey "$cakey" -set_serial "0x$(openssl rand -hex 16)" \
+               -days "$DAYS" -sha256 -extfile "$w/ext.cnf" -out "$w/fullchain.pem" 2>"$w/err" ); then
+        local err; err=$(cat "$w/err" 2>/dev/null); rm -rf "$w"
+        die "issuing the certificate failed: $err"
+    fi
+    if ! openssl verify -CAfile "$ca" "$w/fullchain.pem" >/dev/null 2>&1; then
+        rm -rf "$w"; die "the new certificate does not verify against $ca"
+    fi
+    chmod 0644 "$w/fullchain.pem"; chmod 0600 "$w/privkey.pem"
+    # keep the previous pair until the site works with the new one
+    [ -f "$DEF_CERT" ] && cp -p "$DEF_CERT" "$TLS_DIR/.prev-cert" && cp -p "$DEF_KEY" "$TLS_DIR/.prev-key"
+    mv -f "$w/privkey.pem" "$DEF_KEY"; mv -f "$w/fullchain.pem" "$DEF_CERT"
+    rm -rf "$w"
+}
+restore_prev() {
+    if [ -f "$TLS_DIR/.prev-cert" ]; then mv -f "$TLS_DIR/.prev-cert" "$DEF_CERT"; mv -f "$TLS_DIR/.prev-key" "$DEF_KEY"
+    else rm -f "$DEF_CERT" "$DEF_KEY"; fi
+}
+
+setup_tls() {
+    need_root
+    local ca='' cakey='' name='' force=0 timer=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --ca) ca=${2:-}; shift 2 ;;
+            --ca-key) cakey=${2:-}; shift 2 ;;
+            --name) name=${2:-}; shift 2 ;;
+            --force) force=1; shift ;;
+            --timer) timer=1; shift ;;
+            *) die "setup-tls: unknown option $1" ;;
+        esac
+    done
+    [ -n "$ca" ] && [ -n "$cakey" ] || die "setup-tls needs --ca CA.pem and --ca-key CA-key.pem"
+    ca=$(readlink -f "$ca"); cakey=$(readlink -f "$cakey")
+    for f in "$ca" "$cakey"; do [[ $f =~ ^/[A-Za-z0-9._/-]+$ ]] || die "unsupported characters in path $f"; done
+    [ -f "$SETTINGS" ] || die "$SETTINGS is missing"
+    if [ -z "$name" ]; then
+        name=$(get "$SETTINGS" SERVER_NAME); name=${name%% *}
+        [ -n "$name" ] || die "setup-tls needs --name NAME (the host name or IPv4 address you open Immich with), or SERVER_NAME in $SETTINGS"
+    fi
+    is_ipv4 "$name" ||
+        [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] || die "bad name '$name'"
+    # never replace certificates this tool did not make
+    local cur; cur=$(get "$SETTINGS" TLS_CERT)
+    if [ "$force" = 0 ]; then
+        [ -z "$cur" ] || [ "$cur" = "$DEF_CERT" ] \
+            || die "TLS_CERT in $SETTINGS points to $cur (your own certificate); setup-tls leaves it alone (--force to switch to an issued one)"
+        if [ -e "$DEF_CERT" ] || [ -e "$DEF_KEY" ]; then
+            [ -f "$ISSUED_MARK" ] || die "$TLS_DIR already holds a certificate not issued by setup-tls; move it away first (or --force)"
+        fi
+    fi
+    DAYS=${DAYS:-397}
+    check_ca "$ca" "$cakey"
+    issue "$name" "$ca" "$cakey"
+    local old_settings; old_settings=$(cat "$SETTINGS")
+    set_kv "$SETTINGS" TLS_CERT "$DEF_CERT"; set_kv "$SETTINGS" TLS_KEY "$DEF_KEY"
+    local cur_name; cur_name=$(get "$SETTINGS" SERVER_NAME)
+    [ "${cur_name%% *}" = "$name" ] || set_kv "$SETTINGS" SERVER_NAME "$name"
+    if ! IMMICH_NGINX_QUIET=$QUIET "$0" enable; then
+        restore_prev; printf '%s\n' "$old_settings" > "$SETTINGS"
+        die "the site could not be enabled with the new certificate; previous certificate and settings restored"
+    fi
+    rm -f "$TLS_DIR/.prev-cert" "$TLS_DIR/.prev-key"
+    printf 'CA=%s\nCA_KEY=%s\nNAME=%s\nDAYS=%s\nRENEW_BEFORE=30\n' "$ca" "$cakey" "$name" "$DAYS" > "$RENEW_CONF.new"
+    chmod 0600 "$RENEW_CONF.new"; mv -f "$RENEW_CONF.new" "$RENEW_CONF"
+    : > "$ISSUED_MARK"
+    if [ "$timer" = 1 ]; then
+        # (purging the package removes this enable link again: see postrm)
+        systemctl enable --now immich-tls-renew.timer >/dev/null 2>&1 \
+            || echo "immich-nginx: warning: could not enable immich-tls-renew.timer" >&2
+    fi
+    say "issued a certificate for $name from $ca (valid $DAYS days, until $(openssl x509 -in "$DEF_CERT" -noout -enddate | cut -d= -f2))"
+    if timer_on; then
+        say "renewal: automatic; immich-tls-renew.timer reissues it when under $(get "$RENEW_CONF" RENEW_BEFORE) days remain (needs $cakey to stay readable)"
+    else
+        say "renewal: manual; run 'immich-nginx renew' before it expires (or setup-tls again with --timer)"
+    fi
+    say "Every device must trust $ca (with mkcert: install rootCA.pem on phones and other computers)."
+    say "For shared links, set Administration -> Settings -> Server -> External domain to https://$name"
+}
+
+renew() {
+    need_root
+    local force=0; [ "${1:-}" = --force ] && force=1
+    [ -f "$RENEW_CONF" ] || { say "no certificate issued by setup-tls: nothing to renew"; return 0; }
+    local ca cakey name before
+    ca=$(get "$RENEW_CONF" CA); cakey=$(get "$RENEW_CONF" CA_KEY); name=$(get "$RENEW_CONF" NAME)
+    DAYS=$(get "$RENEW_CONF" DAYS); before=$(get "$RENEW_CONF" RENEW_BEFORE); before=${before:-30}
+    [[ $DAYS =~ ^[0-9]+$ && $before =~ ^[0-9]+$ ]] || die "$RENEW_CONF: bad DAYS or RENEW_BEFORE"
+    if [ "$force" = 0 ] && [ -f "$DEF_CERT" ] && openssl x509 -in "$DEF_CERT" -noout -checkend $((before * 86400)) >/dev/null 2>&1; then
+        say "certificate for $name valid until $(openssl x509 -in "$DEF_CERT" -noout -enddate | cut -d= -f2): not due"
+        return 0
+    fi
+    check_ca "$ca" "$cakey"
+    issue "$name" "$ca" "$cakey"
+    if ! IMMICH_NGINX_QUIET=$QUIET "$0" enable; then
+        restore_prev
+        die "the site rejected the renewed certificate; the previous one is restored"
+    fi
+    rm -f "$TLS_DIR/.prev-cert" "$TLS_DIR/.prev-key"
+    say "renewed the certificate for $name (until $(openssl x509 -in "$DEF_CERT" -noout -enddate | cut -d= -f2))"
+}
+
+status() {
+    need_root
+    if [ -L "$LINK" ] && ours; then echo "enabled: $LINK -> $SITE"
+    elif [ -e "$SITE" ] && ! ours; then echo "not managed: $SITE was not written by immich-nginx"
+    else echo "not enabled"; fi
+    load
+    echo "server_name $SERVER_NAME; listen $LISTEN_HTTPS (redirect: ${LISTEN_HTTP:-none}); upstream $UPSTREAM"
+    echo "certificate $TLS_CERT, key $TLS_KEY; HSTS max-age $HSTS_MAX_AGE; body $MAX_BODY"
+    [ "$DIRECT" = 0 ] || echo "note: Immich also answers without TLS on port ${UPSTREAM##*:} of every address (IMMICH_HOST=127.0.0.1 in $IMMICH_ENV limits it to nginx)"
+    if [ -f "$TLS_CERT" ] && command -v openssl >/dev/null; then
+        openssl x509 -in "$TLS_CERT" -noout -subject -enddate 2>/dev/null | sed 's/^/  /'
+    fi
+    if [ -f "$RENEW_CONF" ]; then
+        local cakey; cakey=$(get "$RENEW_CONF" CA_KEY)
+        if timer_on; then echo "renewal: automatic (immich-tls-renew.timer), from $(get "$RENEW_CONF" CA)"
+        else echo "renewal: manual (timer off; run immich-nginx renew before expiry), from $(get "$RENEW_CONF" CA)"; fi
+        [ -r "$cakey" ] || echo "WARNING: the CA key $cakey is not readable: the certificate will not be renewed (run setup-tls again with its new place)"
+    else
+        echo "renewal: none (certificate not issued by setup-tls)"
+    fi
+}
+
+CMD=${1:-}
+case ${1:-} in
+    enable) enable ;;
+    disable) disable ;;
+    status) status ;;
+    setup-tls) shift; setup_tls "$@" ;;
+    renew) shift; renew "$@" ;;
+    refresh)  # postinst: re-render an enabled site after an upgrade; never fails the upgrade
+        QUIET=1
+        if [ -L "$LINK" ] && ours; then
+            IMMICH_NGINX_QUIET=1 "$0" enable || echo "immich-nginx: the nginx site was not updated (see above); run immich-nginx enable" >&2
+        fi ;;
+    -h|--help) usage ;;
+    *) usage 2 ;;
+esac

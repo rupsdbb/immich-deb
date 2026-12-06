@@ -10,7 +10,7 @@
 #      run the same Immich code (no migrations), so they take no dump and do not push the
 #      useful dumps out of the kept set. If PostgreSQL is not running (its own package is
 #      being upgraded in the same apt run), this is deferred to this package's postinst
-#      (/usr/lib/immich/pre-upgrade-dump), which runs after PostgreSQL is configured and
+#      (/usr/libexec/immich/pre-upgrade-dump), which runs after PostgreSQL is configured and
 #      before Immich starts; the marker /var/lib/immich/pending-dump records the release
 #      whose schema the database has until that dump is taken;
 #   3. runtime-mask immich.service until postinst has finished, so that PostgreSQL or Valkey
@@ -25,9 +25,43 @@ PENDING=/var/lib/immich/pending-dump
 
 @DUMP_FUNCTIONS@
 
+# The settings (immich.env with the database password, nginx.env, tls/) used to live in
+# /opt/immich/config and are in /etc/immich now: the folder is moved (no link is left at the
+# old path). Whether it can be moved is checked first, so that a refusal changes nothing; the
+# move itself is the last step, once the dump has succeeded. The marker CONFIG_MOVED lets
+# postrm move it back if dpkg aborts this upgrade after all (the old version then starts
+# again and reads the old path); postinst removes it.
+OLD_CONFIG=/opt/immich/config
+NEW_CONFIG=/etc/immich
+CONFIG_MOVED=/var/lib/immich/config-moved
+config_to_move() { [ -d "$OLD_CONFIG" ] && [ ! -L "$OLD_CONFIG" ]; }
+check_config_move() {
+    config_to_move || return 0
+    [ -e "$NEW_CONFIG" ] || [ -L "$NEW_CONFIG" ] || return 0
+    [ -d "$NEW_CONFIG" ] && [ ! -L "$NEW_CONFIG" ] && [ -z "$(ls -A "$NEW_CONFIG")" ] && return 0
+    echo "immich: the settings move from $OLD_CONFIG to $NEW_CONFIG, but $NEW_CONFIG already exists." >&2
+    echo "  Merge them into $NEW_CONFIG (immich.env from $OLD_CONFIG holds the database password)," >&2
+    echo "  remove $OLD_CONFIG, then run the upgrade again." >&2
+    return 1
+}
+move_config() {
+    config_to_move || return 0
+    if [ -d "$NEW_CONFIG" ]; then rmdir "$NEW_CONFIG"; fi   # empty (checked above)
+    mv "$OLD_CONFIG" "$NEW_CONFIG"
+    # Certificate paths in nginx.env follow (immich-nginx tells its own certificates by
+    # their path); postinst then writes the HTTPS site again with them.
+    if [ -f "$NEW_CONFIG/nginx.env" ]; then
+        sed -i "s#$OLD_CONFIG/#$NEW_CONFIG/#g" "$NEW_CONFIG/nginx.env"
+    fi
+    install -d -m 0755 "$(dirname "$CONFIG_MOVED")"
+    : > "$CONFIG_MOVED"
+    echo "immich: settings moved from $OLD_CONFIG to $NEW_CONFIG" >&2
+}
+
 case "$1" in
     upgrade|install)
         old_version=${2:-}
+        check_config_move || exit 1
         # The release whose schema the database has: the installed version's, unless an
         # earlier upgrade never took its deferred dump (its postinst did not finish): the
         # database then still has the schema of the release recorded in the marker. With
@@ -49,6 +83,7 @@ case "$1" in
                 echo "immich: PostgreSQL is not running (being upgraded in the same run?); the database" >&2
                 echo "  will be dumped when the package is configured, before Immich ${NEW_VERSION%-*} starts" >&2
             fi
+            move_config
             mask_immich; exit 0
         fi
 
@@ -60,6 +95,7 @@ case "$1" in
                exit 1 ;;
         esac
         rm -f "$PENDING"
+        move_config
         mask_immich
         ;;
 esac

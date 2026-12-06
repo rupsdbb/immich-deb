@@ -1,0 +1,43 @@
+# Written by immich-nginx (immich package) from /usr/share/immich/nginx-site.conf.in
+# and /etc/immich/nginx.env. Changes here are overwritten: edit nginx.env, then run
+#   immich-nginx enable
+
+# Websocket upgrade for live updates (/api/socket.io); other requests keep the upstream
+# connection reusable.
+map $http_upgrade $immich_connection {
+    default upgrade;
+    ''      "";
+}
+
+server {
+%LISTEN_HTTPS%
+    http2 on;
+    server_name %SERVER_NAME%;
+
+    ssl_certificate %TLS_CERT%;
+    ssl_certificate_key %TLS_KEY%;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # Photos and videos of any size: uploads go straight through to Immich instead of
+    # being stored in /var/lib/nginx first, and slow transfers are not cut off.
+    client_max_body_size %MAX_BODY%;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+    send_timeout 600s;
+%HSTS%
+    location / {
+        proxy_pass http://%UPSTREAM%;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_set_header Host $host;
+        # Immich always trusts these headers from the loopback address (nginx here).
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $immich_connection;
+    }
+}
+%REDIRECT%

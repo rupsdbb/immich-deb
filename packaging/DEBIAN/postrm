@@ -3,6 +3,19 @@
 set -e
 
 case "$1" in
+    abort-upgrade|abort-install)
+        # This version's preinst moved the settings from /opt/immich/config to /etc/immich,
+        # but dpkg is putting the old version back: return them to where it reads them.
+        if [ -f /var/lib/immich/config-moved ] && [ -d /etc/immich ] && [ ! -e /opt/immich/config ]; then
+            mv /etc/immich /opt/immich/config
+            if [ -f /opt/immich/config/nginx.env ]; then
+                sed -i 's#/etc/immich/#/opt/immich/config/#g' /opt/immich/config/nginx.env
+            fi
+            echo "immich: settings moved back to /opt/immich/config (upgrade aborted)" >&2
+        fi
+        rm -f /var/lib/immich/config-moved
+        ;;
+
     remove)
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload
@@ -11,9 +24,32 @@ case "$1" in
 
     purge)
         deb-systemd-helper purge immich.service >/dev/null || true
-        # Package state only (the deferred pre-upgrade dump and hardware-groups markers); no
-        # user data lives here.
-        rm -rf /var/lib/immich
+        # Only the package's markers: /var/lib/immich/media is the default media directory
+        # (photos and videos), which purge never removes.
+        rm -f /var/lib/immich/pending-dump /var/lib/immich/hardware-groups /var/lib/immich/config-moved
+        rmdir /var/lib/immich 2>/dev/null || true
+        # The HTTPS site: its renewal timer (setup-tls --timer enables it with systemctl),
+        # the certificates immich-nginx setup-tls issued (never ones you put there yourself),
+        # its settings, and the nginx site if immich-nginx wrote it.
+        deb-systemd-helper purge immich-tls-renew.timer >/dev/null || true
+        rm -f /etc/systemd/system/timers.target.wants/immich-tls-renew.timer
+        tls=/etc/immich/tls
+        if [ -f "$tls/.issued-by-immich-nginx" ]; then
+            rm -f "$tls/fullchain.pem" "$tls/privkey.pem" "$tls/renew.env" \
+                "$tls/.issued-by-immich-nginx" "$tls/.prev-cert" "$tls/.prev-key"
+            rmdir "$tls" 2>/dev/null || true
+        fi
+        rm -f /etc/immich/nginx.env
+        if [ -f /etc/nginx/sites-available/immich ] &&
+            head -n 1 /etc/nginx/sites-available/immich | grep -qF '# Written by immich-nginx (immich package)'; then
+            if [ -L /etc/nginx/sites-enabled/immich ]; then
+                rm -f /etc/nginx/sites-enabled/immich
+                if nginx -t >/dev/null 2>&1; then
+                    invoke-rc.d nginx reload || true
+                fi
+            fi
+            rm -f /etc/nginx/sites-available/immich
+        fi
         # The sandbox drop-in postinst created, unless the administrator has changed it.
         f=/etc/systemd/system/immich.service.d/media-location.conf
         if [ -f "$f" ] && head -n 1 "$f" | grep -q '^# Created by the immich package' &&

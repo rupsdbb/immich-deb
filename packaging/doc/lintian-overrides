@@ -1,6 +1,7 @@
-# Every override below is limited to the bundled application under /opt/immich ("[opt/immich/*]"),
-# so the same finding in the files this kit writes itself (/usr/lib/immich, /usr/share) still fails
-# the build.
+# The overrides for the bundled application are limited to /opt/immich ("[opt/immich/*]"), so the
+# same finding in the files this kit writes itself (/usr/libexec/immich, /usr/share) still fails the
+# build. The last two groups cover the package's own maintainer scripts and unit, each for the
+# reason given above it.
 
 # Private add-on package: the whole self-contained application lives under /opt/immich by design.
 immich: dir-or-file-in-opt *[opt/immich/*]
@@ -43,9 +44,6 @@ immich: privacy-breach-generic *[opt/immich/*]
 immich: custom-library-search-path *[opt/immich/*]
 # Trivial ImageMagick coder modules (dot, matte, ora, pattern, plasma) call no libc functions.
 immich: library-not-linked-against-libc [opt/immich/runtime/vips/lib/ImageMagick-*/modules-*/coders/*]
-
-# Private package, not uploaded to Debian; there is no ITP bug.
-immich: initial-upload-closes-no-bugs
 
 # The package's own service: runtime mask/unmask and reset-failed of immich.service during
 # upgrades (preinst, postinst; see README.Debian "Upgrades and rollback"). deb-systemd-helper and

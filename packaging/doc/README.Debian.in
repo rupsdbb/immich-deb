@@ -45,7 +45,7 @@ Machine learning and OCR (off by default)
 
   The ML master switch defaults through IMMICH_MACHINE_LEARNING_ENABLED=false
   in immich.service. OCR is also saved as off on first install, by
-  /usr/lib/immich/apply-defaults, so enabling ML later does not turn OCR
+  /usr/libexec/immich/apply-defaults, so enabling ML later does not turn OCR
   on as well.
 
   To use ML, run the immich-machine-learning service somewhere and then
@@ -54,19 +54,22 @@ Machine learning and OCR (off by default)
       the URL, and choose which features to use; or
     - add IMMICH_MACHINE_LEARNING_ENABLED=true and
       IMMICH_MACHINE_LEARNING_URL=http://host:3003 to
-      /opt/immich/config/immich.env and restart immich.
+      /etc/immich/immich.env and restart immich.
 
 Sandbox and ImageMagick policy
   immich.service runs Immich in a systemd sandbox: the filesystem is
-  read-only except the media directory (/data/immich) and
-  /opt/immich/logs, /home and /root are read-only, /tmp is private, and
+  read-only except the media directory (/var/lib/immich/media by
+  default; Immich logs to the journal), /home and /root are read-only,
+  /tmp is private, and
   it has no capabilities, no new privileges, a system-call filter and no
   devices except those of Immich's hardware transcoding modes (DRM render
   nodes, NVIDIA, Rockchip mpp_service and dma_heap).
   `systemd-analyze security immich` lists every setting.
 
-  A media directory elsewhere (IMMICH_MEDIA_LOCATION) must be writable in
-  the sandbox. When it is set before the package is installed or
+  Installations from earlier revisions of this package keep their media
+  directory /data/immich (their immich.env names it); the sandbox allows
+  it as well. A media directory elsewhere (IMMICH_MEDIA_LOCATION) must be
+  writable in the sandbox. When it is set before the package is installed or
   upgraded and no drop-in covers it yet, postinst creates
   /etc/systemd/system/immich.service.d/media-location.conf for it. That
   file is yours afterwards: postinst never rewrites it, and purge removes
@@ -110,9 +113,46 @@ Sandbox and ImageMagick policy
   programs, fetch URLs or read other files. The system ImageMagick
   (Debian's imagemagick package, if installed) is not affected.
 
+HTTPS (nginx)
+  Immich listens on port 2283 without TLS. The package can put nginx in
+  front of it with a certificate from a CA your devices already trust,
+  such as mkcert's (install nginx first: apt install nginx):
+
+    sudo immich-nginx setup-tls --name photos.home \
+        --ca "$(mkcert -CAROOT)/rootCA.pem" \
+        --ca-key "$(mkcert -CAROOT)/rootCA-key.pem"
+
+  --name is the host name (or IPv4 address) you open Immich with. The
+  certificate is valid for 397 days and stored in /etc/immich/tls;
+  the CA key is not copied. Renewal is manual by default
+  (`sudo immich-nginx renew` before it expires); add --timer for the
+  daily immich-tls-renew.timer, which renews it 30 days ahead (the CA key
+  must then stay where it is). Or use a certificate of your own: set
+  TLS_CERT, TLS_KEY and SERVER_NAME in /etc/immich/nginx.env and
+  run `sudo immich-nginx enable`. `sudo immich-nginx status` shows the
+  site, the certificate's expiry and the renewal. See immich-nginx(8).
+
+  The site proxies websockets, lets uploads of any size go straight
+  through to Immich, redirects HTTP to HTTPS and sends HSTS for a year.
+  It is written again from the new template on every upgrade while
+  enabled; nginx.env is written once and never changed by upgrades.
+  Every phone and computer must trust the CA. Port 2283 stays open
+  without TLS (the app on the local network may use it):
+  IMMICH_HOST=127.0.0.1 in immich.env limits it to nginx. Set
+  Administration -> Settings -> Server -> External domain to the HTTPS
+  address so shared links use it. Purge removes the site, nginx.env and
+  the certificates setup-tls issued.
+
+Settings check on upgrades
+  Immich silently ignores a setting it does not know. Each upgrade
+  compares the IMMICH_*, DB_* and REDIS_* names in
+  /etc/immich/immich.env with those the new release knows (taken
+  from the release itself at build time) and names any unknown ones.
+  Check by hand with `sudo /usr/libexec/immich/check-settings`.
+
 Administration commands (immich-admin)
   Immich's administration commands run as root with immich-admin, which
-  switches to the immich user and reads /opt/immich/config/immich.env as
+  switches to the immich user and reads /etc/immich/immich.env as
   the service does:
 
     sudo immich-admin reset-admin-password
@@ -127,6 +167,21 @@ Memory allocator
   dependency of this package) when it is installed, as Immich's Docker
   image does.
 
+Settings location (/etc/immich)
+  The settings (immich.env, nginx.env, tls/) are in /etc/immich, owned
+  root:immich and readable by the immich group only. Older revisions of
+  this package kept them in /opt/immich/config: the upgrade moves that
+  folder to /etc/immich (permissions kept; nothing is left at the old
+  path, so update scripts or notes that use it). If /etc/immich already
+  holds files, the upgrade stops before changing anything and asks you to
+  merge the two first. If the upgrade is aborted, the folder is moved
+  back. Going back to an older revision of the package later needs it
+  moved back by hand, with the paths in nginx.env:
+
+    sudo mv /etc/immich /opt/immich/config
+    sudo sed -i 's#/etc/immich/#/opt/immich/config/#g' \
+        /opt/immich/config/nginx.env
+
 Upgrades and rollback
   Immich migrates its database schema itself when it starts. All pending migrations run
   in one transaction: if one fails nothing is changed and the new version refuses to
@@ -136,7 +191,7 @@ Upgrades and rollback
   removed or purged older version: both keep the database; after a purge the release is
   read from Immich's own version_history table) the package dumps the database (pg_dump,
   custom format) to
-    /data/immich/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
+    /var/lib/immich/media/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
   (under IMMICH_MEDIA_LOCATION from immich.env if you moved the media directory) and keeps
   the newest 5 (IMMICH_PREUPGRADE_KEEP=<n>, at least 1, changes it). Packaging-only
   upgrades (3.4.2-5 to 3.4.2-6) and reinstalls run the same Immich, which migrates
@@ -162,8 +217,8 @@ Upgrades and rollback
 
   Installing an older Immich release is refused, because Immich cannot run on a
   database migrated by a newer release. To roll back an upgrade:
-    sudo /usr/lib/immich/restore-dump \
-        /data/immich/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
+    sudo /usr/libexec/immich/restore-dump \
+        /var/lib/immich/media/backups/pre-upgrade/immich-<old>-to-<new>-<date>.dump
     sudo env IMMICH_ALLOW_DOWNGRADE=1 IMMICH_SKIP_PREUPGRADE_BACKUP=1 \
         apt install immich=<old version>
     sudo systemctl unmask --runtime immich; sudo systemctl reset-failed immich
@@ -182,13 +237,13 @@ Upgrades and rollback
   (The dumps are readable by root only, hence "sudo cat". The repository keeps older
   versions in its pool.) restore-dump handles the package's own dumps; Immich's own
   nightly backups (backups/immich-db-backup-*.sql.gz) are plain SQL and are restored
-  through Immich itself. Photos in /data/immich are not touched by upgrades or rollbacks.
+  through Immich itself. Photos in the media directory are not touched by upgrades or rollbacks.
   The media directory is created on the first installation only; its owner, permissions
   or mount are never changed afterwards.
 
   PostgreSQL extensions: the package depends on the VectorChord and pgvector versions
   this Immich release supports, so apt will not install incompatible ones. When an
-  extension package is upgraded, a dpkg trigger runs /usr/lib/immich/db-extensions, which
+  extension package is upgraded, a dpkg trigger runs /usr/libexec/immich/db-extensions, which
   dumps the database to the same directory as the pre-upgrade dumps
   (immich-extensions-<extension>-<old>-to-<new>-<date>.dump; the newest 5 of these are
   kept separately, so they never push out a release-upgrade dump), stops and
@@ -196,7 +251,7 @@ Upgrades and rollback
   EXTENSION ... UPDATE as the postgres superuser (Immich's own database role may not),
   and starts Immich again (also if the update fails, so that it reports the problem).
   If Immich ever reports that it cannot update an extension, run
-    sudo /usr/lib/immich/db-extensions
+    sudo /usr/libexec/immich/db-extensions
 
   PostgreSQL cluster: Immich always uses the PostgreSQL 17 "main" cluster, also if an
   older cluster (for example 15/main after an upgrade from Debian 12) is still present;
@@ -221,6 +276,11 @@ Upgrades and rollback
   setting read later (postgresql.auto.conf from ALTER SYSTEM, or a conf.d file sorting
   after immich-vchord.conf, or a line in postgresql.conf below include_dir) lacks vchord,
   the package stops with a message naming it.
+
+  apt purge keeps immich-vchord.conf, like the database itself: the
+  immich database uses VectorChord, which PostgreSQL must keep loading.
+  Delete the file (and restart PostgreSQL) only after dropping the
+  database.
 
 Source availability
   Immich:            https://github.com/immich-app/immich  (tag v@IMMICH_VERSION@)

@@ -11,7 +11,7 @@ case "$1" in
 
     remove|deconfigure)
         if [ -d /run/systemd/system ]; then
-            deb-systemd-invoke stop immich.service >/dev/null || true
+            deb-systemd-invoke stop immich.service immich-tls-renew.timer >/dev/null || true
         fi
         ;;
 esac

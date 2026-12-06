@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 
-CONFIG_DIR=/opt/immich/config
+CONFIG_DIR=/etc/immich
 ENV_FILE="$CONFIG_DIR/immich.env"
 PG_VERSION=17
 PG_CLUSTER=main
@@ -171,7 +171,7 @@ REDIS_HOSTNAME=127.0.0.1
 REDIS_PORT=6379
 REDIS_DBINDEX=0
 
-IMMICH_MEDIA_LOCATION=/data/immich
+IMMICH_MEDIA_LOCATION=/var/lib/immich/media
 EOFENV
 
     chown root:immich "$temporary"

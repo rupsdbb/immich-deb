@@ -1,0 +1,101 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH IMMICH-NGINX 8 2026 immich "Immich package"
+.SH NAME
+immich-nginx \- manage the HTTPS site (nginx) and TLS certificate of Immich
+.SH SYNOPSIS
+.B immich-nginx setup-tls
+.B \-\-ca
+.I CA.pem
+.B \-\-ca-key
+.I CA-key.pem
+.RB [ \-\-name
+.IR NAME ]
+.RB [ \-\-timer ]
+.RB [ \-\-force ]
+.br
+.B immich-nginx
+.RB { enable | disable | status }
+.br
+.B immich-nginx renew
+.RB [ \-\-force ]
+.SH DESCRIPTION
+.B immich-nginx
+puts nginx in front of Immich, so that browsers and the Immich app reach it over HTTPS.
+The site is written to
+.I /etc/nginx/sites-available/immich
+from the settings in
+.IR /etc/immich/nginx.env .
+It proxies websockets (live updates), lets uploads of any size go straight through to
+Immich, and redirects plain HTTP to HTTPS. Install nginx first
+.RB ( "apt install nginx" ).
+Run every command as root.
+.SH COMMANDS
+.TP
+.B setup-tls
+Issue a certificate for
+.I NAME
+(a host name, or an IPv4 address; default: SERVER_NAME in nginx.env) signed by a CA your
+devices already trust, such as mkcert's
+.I rootCA.pem
+and
+.I rootCA-key.pem
+(their folder is printed by
+.BR "mkcert \-CAROOT" ),
+store it in
+.I /etc/immich/tls
+and enable the site. The CA key is not copied; renewal reads it from where it is.
+A certificate this tool did not issue is never replaced without
+.BR \-\-force .
+With
+.BR \-\-timer ,
+the daily
+.B immich-tls-renew.timer
+renews the certificate automatically; otherwise renewal is manual.
+.TP
+.B enable
+Write the site from nginx.env and enable it, for example after changing nginx.env or to use
+a certificate of your own (TLS_CERT and TLS_KEY). Refuses, leaving nginx as it was, when
+the settings are invalid, the certificate is missing, expired, not valid for SERVER_NAME or
+does not match its key, the site file exists but was not written by
+.BR immich-nginx ,
+or
+.B nginx \-t
+rejects the result.
+.TP
+.B disable
+Disable the site (the file stays).
+.TP
+.B status
+Show whether the site is enabled, its settings, the certificate and how it is renewed.
+.TP
+.B renew
+Reissue the certificate from the same CA when it expires within 30 days
+.RB ( \-\-force :
+now). The previous certificate stays in use if anything fails.
+.SH FILES
+.TP
+.I /etc/immich/nginx.env
+Settings of the site: SERVER_NAME, LISTEN_HTTPS, LISTEN_HTTP, TLS_CERT, TLS_KEY,
+HSTS_MAX_AGE, MAX_BODY. Written once by the package and never changed by upgrades.
+.TP
+.I /etc/immich/tls
+Certificates issued by
+.BR setup-tls ,
+and the renewal settings (renew.env).
+.SH NOTES
+Every device must trust the CA. Immich also keeps answering without TLS on port 2283;
+IMMICH_HOST=127.0.0.1 in
+.I /etc/immich/immich.env
+limits that to nginx. For links shared from Immich, set Administration \-> Settings \->
+Server \-> External domain to the HTTPS address.
+.SH EXAMPLES
+.nf
+sudo immich-nginx setup-tls \-\-name photos.home \e
+    \-\-ca "$(mkcert \-CAROOT)/rootCA.pem" \e
+    \-\-ca-key "$(mkcert \-CAROOT)/rootCA-key.pem" \-\-timer
+sudo immich-nginx status
+.fi
+.SH SEE ALSO
+.BR immich-admin (8),
+.BR nginx (8),
+.I /usr/share/doc/immich/README.Debian

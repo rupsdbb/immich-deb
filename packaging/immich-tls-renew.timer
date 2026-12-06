@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check of Immich's TLS certificate (renewed 30 days before expiry)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -46,7 +46,7 @@ if [ "${IMMICH_SKIP_PREUPGRADE_BACKUP:-}" = 1 ]; then
 else
     if ! media_ready "$media"; then
         media_not_ready_message "$media"
-        log "extensions not updated; run /usr/lib/immich/db-extensions once the media directory is back"
+        log "extensions not updated; run /usr/libexec/immich/db-extensions once the media directory is back"
         exit 1
     fi
     # backups/ owned like Immich's own folders: a root-owned one would keep Immich from

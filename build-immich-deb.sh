@@ -518,7 +518,7 @@ for v in VERSION DEB_VERSION IMMICH_COMMIT NODE_VERSION NPM_VERSION FFMPEG_VERSI
   export "TPL_$v=${!v}"
 done
 export TPL_HAS_FUTO=$HAS_FUTO TPL_HAS_NATIVE_CORE=$HAS_NATIVE_CORE
-# Shared by preinst and the helpers in /usr/lib/immich (preinst cannot source a file).
+# Shared by preinst and the helpers in /usr/libexec/immich (preinst cannot source a file).
 TPL_DUMP_FUNCTIONS=$(cat "$KIT/packaging/dump-functions.sh"); export TPL_DUMP_FUNCTIONS
 export TPL_IMMICH_VERSION=$VERSION TPL_FDK_COMMIT_SHORT=${FDK_COMMIT:0:8} \
        TPL_RESTIC_PROXY_IMAGE=$RESTIC_PROXY_IMAGE:$RESTIC_PROXY_TAG
@@ -625,20 +625,45 @@ find "$O/app" -type f -path '*/better-sqlite3/build/Release/test_extension.node'
 find "$O/app" -type d -name __pycache__ -prune -exec rm -rf {} +
 
 # packaging files
-install -d -m 0755 "$ST/DEBIAN" "$ST/usr/lib/immich" "$ST/usr/lib/systemd/system" "$ST/usr/share/lintian/overrides"
+install -d -m 0755 "$ST/DEBIAN" "$ST/usr/libexec/immich" "$ST/usr/lib/systemd/system" "$ST/usr/share/lintian/overrides"
 install -m 0755 "$KIT"/packaging/DEBIAN/{postinst,prerm,postrm} "$ST/DEBIAN/"
 subst "$KIT/packaging/DEBIAN/preinst.in" > "$ST/DEBIAN/preinst"
 install -m 0644 "$KIT/packaging/DEBIAN/triggers" "$ST/DEBIAN/triggers"
 # Every helper is a template (the database extensions postgresql-setup creates come from the
 # release itself, pins.py: @Extensions in its schema; several share @DUMP_FUNCTIONS@).
-for f in "$KIT"/packaging/usr/lib/immich/*; do
-  subst "$f" > "$ST/usr/lib/immich/${f##*/}"
-  chmod 0755 "$ST/usr/lib/immich/${f##*/}"
+for f in "$KIT"/packaging/usr/libexec/immich/*; do
+  subst "$f" > "$ST/usr/libexec/immich/${f##*/}"
+  chmod 0755 "$ST/usr/libexec/immich/${f##*/}"
 done
 subst "$KIT/packaging/immich.service.in" > "$ST/usr/lib/systemd/system/immich.service"
 install -D -m 0755 "$KIT/packaging/usr/sbin/immich-admin" "$ST/usr/sbin/immich-admin"
 install -d -m 0755 "$ST/usr/share/man/man8"
 gzip -9n -c "$KIT/packaging/usr/share/man/man8/immich-admin.8" > "$ST/usr/share/man/man8/immich-admin.8.gz"
+# HTTPS site: immich-nginx, its site template and default settings, the renewal timer
+install -m 0755 "$KIT/packaging/usr/sbin/immich-nginx" "$ST/usr/sbin/immich-nginx"
+bash -n "$ST/usr/sbin/immich-nginx" || die "immich-nginx has a syntax error"
+gzip -9n -c "$KIT/packaging/usr/share/man/man8/immich-nginx.8" > "$ST/usr/share/man/man8/immich-nginx.8.gz"
+install -d -m 0755 "$ST/usr/share/immich"
+install -m 0644 "$KIT"/packaging/usr/share/immich/{nginx-site.conf.in,nginx.env} "$ST/usr/share/immich/"
+install -m 0644 "$KIT"/packaging/immich-tls-renew.{service,timer} "$ST/usr/lib/systemd/system/"
+# Settings this release knows, for check-settings: its environment schema (EnvSchema), the
+# names its server reads directly (process.env.X: machine learning, ...) and those of its
+# start scripts (DB_PASSWORD_FILE, CPU_CORES, ...).
+ENVDTO=$O/app/server/dist/dtos/env.dto.js
+[ -f "$ENVDTO" ] || die "$ENVDTO missing: Immich's environment schema moved (check-settings depends on it)"
+{
+  sed -n '/EnvSchema = /,/meta(/p' "$ENVDTO" | grep -oE '^[[:space:]]+[A-Z][A-Z0-9_]+:' | tr -d ' :'
+  grep -rhoE 'process\.env\.[A-Z][A-Z0-9_]+' --include='*.js' "$O/app/server/dist" | sed 's/^process\.env\.//'
+  grep -ohE '\$\{?[A-Z][A-Z0-9_]+' "$O/app/server/bin/start.sh" "$O/app/server/bin/get-cpus.sh" | tr -d '${'
+  grep -oE 'read_file_and_export "[A-Z0-9_]+"' "$O/app/server/bin/start.sh" | cut -d'"' -f2
+} | sort -u > "$ST/usr/share/immich/known-settings"
+nknown=$(grep -cE '^(IMMICH|DB|REDIS)_' "$ST/usr/share/immich/known-settings")
+[ "$nknown" -ge 40 ] || die "only $nknown Immich settings found in $ENVDTO; its format changed? (check-settings depends on it)"
+for k in IMMICH_MEDIA_LOCATION IMMICH_HOST IMMICH_PORT IMMICH_MACHINE_LEARNING_ENABLED DB_HOSTNAME DB_PORT \
+         DB_PASSWORD DB_PASSWORD_FILE DB_VECTOR_EXTENSION REDIS_HOSTNAME REDIS_PORT REDIS_DBINDEX; do
+  grep -qx "$k" "$ST/usr/share/immich/known-settings" || die "known settings lack $k (check-settings would flag it)"
+done
+echo "known settings: $nknown Immich names"
 install -m 0644 "$KIT/packaging/doc/lintian-overrides" "$ST/usr/share/lintian/overrides/immich"
 
 DOC=$ST/usr/share/doc/immich
@@ -665,7 +690,10 @@ find "$ST" -type f -perm -u+x -print0 | while IFS= read -r -d '' f; do
     chmod 0644 "$f"
   fi
 done
-chmod 0755 "$ST"/DEBIAN/{preinst,postinst,prerm,postrm} "$ST"/usr/lib/immich/*
+chmod 0755 "$ST"/DEBIAN/{preinst,postinst,prerm,postrm} "$ST"/usr/libexec/immich/*
+# DEBIAN/md5sums: checksums of every shipped file, for dpkg --verify and debsums.
+(cd "$ST" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 md5sum) > "$ST/DEBIAN/md5sums"
+chmod 0644 "$ST/DEBIAN/md5sums"
 broken=$(find -L "$ST" -type l | wc -l); [ "$broken" = 0 ] || die "$broken broken symlinks in staging tree"
 
 # Depends: shared-library dependencies of every ELF object + fixed runtime dependencies

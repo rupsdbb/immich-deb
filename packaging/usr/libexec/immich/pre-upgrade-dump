@@ -5,7 +5,7 @@
 # and dump the database before a different release migrates it. Called by postinst configure
 # after postgresql-setup has started PostgreSQL and before Immich starts:
 #
-#   /usr/lib/immich/pre-upgrade-dump <schema-version|unknown> [<new-version>]
+#   /usr/libexec/immich/pre-upgrade-dump <schema-version|unknown> [<new-version>]
 #
 # <schema-version> is the release whose schema the database has ("unknown": ask the
 # database). Same file names, settings (IMMICH_ALLOW_DOWNGRADE, IMMICH_SKIP_PREUPGRADE_BACKUP,
