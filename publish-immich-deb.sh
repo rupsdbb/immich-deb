@@ -370,15 +370,18 @@ for entry in "${ADD[@]}"; do
   put "$deb" "$REPO/$pooldir/$name"
   cmp -s "$deb" "$REPO/$pooldir/$name" || die "copy of $name into the pool failed"
 done
-# Indexes first, each also under by-hash/SHA256/<sum> (Acquire-By-Hash): a client that already
+# Indexes first, each also under by-hash/SHA256/<sum> and by-hash/SHA512/<sum> (Acquire-By-Hash;
+# Release lists both and apt asks for the strongest, SHA512): a client that already
 # fetched the old InRelease keeps finding the old indexes by hash, one that fetches the new
 # InRelease finds the new ones, so nobody sees a mix while files are being replaced.
 for arch in $ARCHES; do
   dst=$REPO/dists/$DIST/$COMPONENT/binary-$arch
-  sudo install -d -o root -g root -m 0755 "$dst/by-hash/SHA256"
-  for f in Packages Packages.gz; do
-    sum=$(sha256sum "$D/$COMPONENT/binary-$arch/$f" | cut -d' ' -f1)
-    put "$D/$COMPONENT/binary-$arch/$f" "$dst/by-hash/SHA256/$sum"
+  for h in SHA256 SHA512; do
+    sudo install -d -o root -g root -m 0755 "$dst/by-hash/$h"
+    for f in Packages Packages.gz; do
+      sum=$("${h,,}sum" "$D/$COMPONENT/binary-$arch/$f" | cut -d' ' -f1)
+      put "$D/$COMPONENT/binary-$arch/$f" "$dst/by-hash/$h/$sum"
+    done
   done
   for f in Packages Packages.gz; do put "$D/$COMPONENT/binary-$arch/$f" "$dst/$f"; done
 done
@@ -401,11 +404,12 @@ done
 for f in "${REMOVE[@]}"; do sudo rm -f "$REPO/$f"; done
 
 # Keep the by-hash files of the newest few index generations (old clients may still need them).
-for arch in $ARCHES; do
-  bh=$REPO/dists/$DIST/$COMPONENT/binary-$arch/by-hash/SHA256
+for arch in $ARCHES; do for h in SHA256 SHA512; do
+  bh=$REPO/dists/$DIST/$COMPONENT/binary-$arch/by-hash/$h
+  [ -d "$bh" ] || continue
   find "$bh" -maxdepth 1 -type f -printf '%T@ %p\n' | sort -rn | tail -n +7 | cut -d' ' -f2- \
     | while read -r old; do sudo find "$old" -maxdepth 0 -type f -delete; done
-done
+done; done
 echo "Published $REPO ($DIST/$COMPONENT), signed by $KEY_ID."
 if [ "$INIT" = 1 ]; then
   if [[ $URL == file://* ]]; then

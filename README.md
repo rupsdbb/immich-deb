@@ -160,7 +160,8 @@ them. A killed build is simply run again with the same command; it builds the sa
 Copies packages into `pool/`, regenerates `Packages` for each architecture, writes `Release`
 and signs it (`InRelease`, `Release.gpg`). Nothing in the repository changes until the
 signature verifies against apt's keyring for the repository. Indexes are also published by
-hash (`Acquire-By-Hash`) and the signed `Release` goes last, so clients never see a mix of
+hash (`Acquire-By-Hash`, under both `by-hash/SHA256` and `by-hash/SHA512`: `Release` lists
+both and apt asks for the strongest) and the signed `Release` goes last, so clients never see a mix of
 old and new files, and every file is written under a temporary name and renamed into place,
 so nobody reads a half-written one. It refuses to overwrite a pool file with different
 content unless `--replace` is given: clients that already downloaded a version reject a
@@ -481,6 +482,8 @@ publish-immich-deb.sh     repository publishing
 watch-immich-releases.sh  builds new upstream releases (never publishes)
 systemd/                  user service and daily timer for the watcher
 tests/watch-test.sh       self-test of the watcher (simulated release, stand-in build; offline)
+tests/publish-test.sh     publishes a dummy package to a throw-away repository and reads it
+                          with apt over HTTP (by-hash indexes; needs sudo)
 cockpit/                  web interface: a Cockpit page, styled like Cockpit (PatternFly)
 lib/ui-status.sh          state of kit, workspace, repository and machine as JSON, for the page
 config.env.example        settings template (copy to config.env, which git ignores)
