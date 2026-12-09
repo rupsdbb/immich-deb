@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Continuous integration of the kit. Every job runs for amd64 and arm64 (GitHub's native
+# runners), in Debian 13 containers: the release the package is built for.
+#
+#   lint           shell syntax of every script, shellcheck (errors fail the job)
+#   watch-test     the release watcher (simulated release, stand-in build; offline)
+#   publish-test   publishing to a throw-away signed repository, read back by apt over HTTP
+#   build          the full build of IMMICH_VERSION (review gate, smoke test, Lintian), a
+#                  rebuild that must give the same package, then the package installed from a
+#                  signed repository on a Debian 13 machine with systemd: Immich starts, and
+#                  tests/nginx-test.sh (HTTPS site, certificates, settings check, purge,
+#                  reinstall)
+#
+# Nothing is published, and the built packages are NOT uploaded: they contain components whose
+# licences do not allow passing them on (see Licensing in README.md). Only the logs, the
+# Lintian report and the package checksums are kept.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 3 * * 1"      # weekly: notice when Debian or upstream downloads break the build
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Immich release to build (e.g. 3.4.2); empty: IMMICH_VERSION below"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The release whose upstream recipes upstream-reviewed/ holds. Raise it together with an
+  # --accept-upstream commit; a release whose recipes differ stops at the review gate.
+  IMMICH_VERSION: "3.4.2"
+  MAINTAINER: "immich-deb CI <ci@example.invalid>"
+
+jobs:
+  lint:
+    name: lint (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends shellcheck python3
+      - name: Syntax
+        run: |
+          set -e
+          for f in *.sh lib/*.sh tests/*.sh packaging/*.sh packaging/usr/sbin/* packaging/usr/libexec/immich/*; do
+            bash -n "$f"
+          done
+          for f in packaging/DEBIAN/postinst packaging/DEBIAN/postrm packaging/DEBIAN/preinst.in packaging/DEBIAN/prerm; do
+            sh -n "$f"
+          done
+          for f in lib/*.py; do python3 -m py_compile "$f"; done
+      - name: shellcheck (errors fail, warnings are shown)
+        run: |
+          files="*.sh lib/*.sh tests/*.sh packaging/usr/sbin/* packaging/usr/libexec/immich/* packaging/DEBIAN/postinst packaging/DEBIAN/postrm packaging/DEBIAN/preinst.in packaging/DEBIAN/prerm"
+          # dump-functions.sh has no shebang: the build copies it into the sh scripts.
+          shellcheck -S warning -x $files || true
+          shellcheck -S warning -s sh packaging/dump-functions.sh || true
+          shellcheck -S error -x $files
+          shellcheck -S error -s sh packaging/dump-functions.sh
+
+  watch-test:
+    name: watch-test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends git ca-certificates curl python3 dpkg util-linux
+      - name: watch-test
+        run: |
+          cp config.env.example config.env
+          bash tests/watch-test.sh
+
+  publish-test:
+    name: publish-test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends sudo ca-certificates curl gnupg gpg-agent gpgv apt-utils dpkg-dev python3
+      - name: publish-test
+        run: bash tests/publish-test.sh
+
+  build:
+    name: build and install (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # The job itself runs on the runner, so that it can start two Debian 13 containers: one
+    # that builds, and one with systemd as PID 1 that installs the package.
+    timeout-minutes: 240
+    env:
+      WS: ${{ runner.temp }}/ws
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disk space (the workspace needs about 10 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h / "$RUNNER_TEMP"
+      - name: Release
+        id: release
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          v=${INPUT_VERSION:-$IMMICH_VERSION}
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release: $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: config.env
+        run: |
+          cp config.env.example config.env
+          sed -i "s|^MAINTAINER=.*|MAINTAINER=\"$MAINTAINER\"|" config.env
+          mkdir -p "$WS"
+      # --init: the build re-runs itself under setsid --wait, which waits for any child; as
+      # the container's PID 1 it would also receive orphaned processes and stop the build.
+      - name: Build (review gate, image stack, application, smoke test, Lintian)
+        run: |
+          docker run --rm --init --privileged -e DEBIAN_FRONTEND=noninteractive \
+            -v "$PWD:/kit" -v "$WS:/ws" debian:trixie bash -c '
+              set -e
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends sudo >/dev/null
+              git config --global --add safe.directory /kit 2>/dev/null || true
+              /kit/build-immich-deb.sh "${{ steps.release.outputs.version }}" --workspace /ws'
+      # Packaging the same inputs again must give the same bytes (README: "Builds are
+      # reproducible"). Not --clean: recompiling the application is not reproducible (pnpm
+      # records install times in node_modules, and the core plugin's wasm snapshot holds a
+      # random id), and the workspace caches that build for exactly this reason.
+      - name: Rebuild in the same workspace (must give the same package)
+        run: |
+          set -e
+          v=${{ steps.release.outputs.version }}
+          sudo sh -c "cd '$WS/out' && sha256sum immich_${v}-*_${{ matrix.arch }}.deb" > "$RUNNER_TEMP/first.sha256"
+          cat "$RUNNER_TEMP/first.sha256"
+          docker run --rm --init --privileged -e DEBIAN_FRONTEND=noninteractive \
+            -v "$PWD:/kit" -v "$WS:/ws" debian:trixie bash -c '
+              set -e
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends sudo >/dev/null
+              /kit/build-immich-deb.sh "'"$v"'" --workspace /ws --no-lintian'
+          sudo sh -c "cd '$WS/out' && sha256sum -c" < "$RUNNER_TEMP/first.sha256"
+      - name: Debian 13 test machine (systemd as PID 1)
+        run: |
+          docker build -q -t immich-deb-test -f tests/debian13-systemd.Dockerfile tests
+          docker run -d --name idt --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            -v "$PWD:/kit" -v "$WS/out:/out:ro" immich-deb-test
+          docker exec idt systemctl is-system-running --wait || true
+          docker exec idt sh -c '. /etc/os-release && echo "$PRETTY_NAME, $(systemctl --version | head -n 1)"'
+      - name: Install from a signed repository (publish --init, apt install)
+        run: |
+          v=${{ steps.release.outputs.version }}
+          docker exec -w /kit idt bash -c '
+            set -e
+            deb=$(ls /out/immich_'"$v"'-*_${{ matrix.arch }}.deb | tail -n 1)
+            ./publish-immich-deb.sh --init --url file:///srv/apt/immich "$deb"
+            cp /srv/apt/immich/immich.sources /etc/apt/sources.list.d/
+            apt-get update -q
+            apt-get install -y -q immich
+            for _ in $(seq 120); do
+              curl -fsS -m 3 http://127.0.0.1:2283/api/server/ping && exit 0; sleep 1
+            done
+            systemctl status immich --no-pager || true; exit 1'
+      - name: nginx-test (HTTPS site, certificates, settings check, purge, reinstall)
+        run: |
+          v=${{ steps.release.outputs.version }}
+          docker exec -u tester -w /kit idt bash -c 'bash tests/nginx-test.sh $(ls /out/immich_'"$v"'-*_${{ matrix.arch }}.deb | tail -n 1)'
+      - name: Journal of the test machine
+        if: failure()
+        run: docker exec idt journalctl --no-pager -n 300 || true
+      - name: Collect logs and checksums (not the package)
+        if: always()
+        run: |
+          mkdir -p ci-logs
+          sudo sh -c "cp '$WS'/logs/*.log ci-logs/ 2>/dev/null; cp '$WS'/out/*.sha256 '$WS'/out/*.buildinfo '$WS'/out/*.lintian ci-logs/ 2>/dev/null" || true
+          sudo chown -R "$(id -u)" ci-logs
+          ls -l ci-logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.arch }}
+          path: ci-logs/
+          retention-days: 14
+          if-no-files-found: warn
