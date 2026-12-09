@@ -1,5 +1,8 @@
 # immich-deb
 
+[![CI](https://github.com/rupsdbb/immich-deb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rupsdbb/immich-deb/actions/workflows/ci.yml)
+[![Immich](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2Frupsdbb%2Fimmich-deb%2Fmain%2F.github%2Fworkflows%2Fci.yml&query=%24.env.IMMICH_VERSION&label=Immich&color=4250af&logo=immich&logoColor=white)](https://github.com/immich-app/immich/releases)
+
 Build and publish a native (Docker-free) Debian 13 package of [Immich](https://immich.app)
 from any upstream release tag, for your own APT repository.
 
