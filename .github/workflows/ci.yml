@@ -123,8 +123,6 @@ jobs:
     # The job itself runs on the runner, so that it can start two Debian 13 containers: one
     # that builds, and one with systemd as PID 1 that installs the package.
     timeout-minutes: 240
-    env:
-      WS: ${{ runner.temp }}/ws
     steps:
       - uses: actions/checkout@v4
       - name: Disk space (the workspace needs about 10 GB)
@@ -143,7 +141,10 @@ jobs:
         run: |
           cp config.env.example config.env
           sed -i "s|^MAINTAINER=.*|MAINTAINER=\"$MAINTAINER\"|" config.env
-          mkdir -p "$WS"
+          # The workspace (WS, for the later steps): the runner context is not available in a
+          # job's env, so it is set here.
+          echo "WS=$RUNNER_TEMP/ws" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ws"
       # --init: the build re-runs itself under setsid --wait, which waits for any child; as
       # the container's PID 1 it would also receive orphaned processes and stop the build.
       - name: Build (review gate, image stack, application, smoke test, Lintian)
