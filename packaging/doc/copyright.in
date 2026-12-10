@@ -102,7 +102,10 @@ Copyright: libvips: John Cupitt and other contributors
  libjxl, jpegli: the JPEG XL Project Authors
  LibRaw: LibRaw LLC and contributors
  ImageMagick: ImageMagick Studio LLC
-License: LGPL-2+ and LGPL-3+ and (LGPL-2.1 or CDDL-1.0) and BSD-3-clause and ImageMagick
+@IF_ULTRAHDR@
+ libultrahdr: Google LLC and contributors
+@ENDIF_ULTRAHDR@
+License: @IMAGE_STACK_LICENSE@
 Comment: Image-processing stack, built from source to match Immich's
  base-server-prod:@BASE_IMAGE_TAG@ image (immich-app/base-images commit
  @BASE_IMAGES_REV@), with the same revisions,
@@ -114,15 +117,21 @@ Comment: Image-processing stack, built from source to match Immich's
  jpegli: BSD-3-clause, plus Google's patent grant (PATENTS). LibRaw
  @LIBRAW_VERSION@: LGPL-2.1 or CDDL-1.0, at the user's option. ImageMagick @IMAGEMAGICK_VERSION@:
  ImageMagick License.
+@IF_ULTRAHDR@
+ libultrahdr @LIBULTRAHDR_VERSION@ (Ultra HDR gain-map JPEGs, Google): Apache-2.0.
+@ENDIF_ULTRAHDR@
  .
  HEVC (iPhone HEIC) decoding goes through Debian's libde265, which is
  linked dynamically. HEVC is covered by patents in some countries.
 
+@IF_SHARP@
 Files: opt/immich/app/server/node_modules/.pnpm/sharp@*/node_modules/sharp/src/build/*
 Copyright: 2013 Lovell Fuller and others
 License: Apache-2.0
 Comment: sharp @SHARP_VERSION@'s native binding, compiled locally against the libvips
  above (SHARP_FORCE_GLOBAL_LIBVIPS), as Immich's Docker build does.
+
+@ENDIF_SHARP@
 
 Files: opt/immich/build/geodata/cities500.txt
  opt/immich/build/geodata/admin1CodesASCII.txt

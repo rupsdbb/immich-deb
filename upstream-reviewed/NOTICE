@@ -1,8 +1,9 @@
 upstream-reviewed/ — reviewed copies of upstream build recipes
 ==================================================================
 
-The files under base-images/ and immich/ are copied, some lightly normalised (image
-tags and digests replaced by placeholders, lists extracted), from:
+One directory per major Immich release (v3/, v4/, ...). The files under its base-images/
+and immich/ are copied, some lightly normalised (image tags and digests replaced by
+placeholders, lists extracted), from:
 
   immich-app/base-images  https://github.com/immich-app/base-images
                           server/Dockerfile, server/sources/*.sh, the library patches
@@ -19,6 +20,10 @@ which section 13 of both licences allows to be combined.
 They are not used to build anything. lib/drift.py compares them with the upstream
 recipes of each build and stops the build when upstream has changed something that
 this kit re-implements; `build-immich-deb.sh <version> --accept-upstream` replaces
-them after review. The current snapshot was taken from base-images commit
-c15f4ca09a26ae1dc905e351dedc79579f63960a and Immich v3.4.2 (the Immich files are
-identical for v3.4.1); the library patches and server/policy.xml were added to it then.
+the snapshot of that major release after review. The builds use the snapshot of
+their major release:
+
+  v3/  base-images commit c15f4ca09a26ae1dc905e351dedc79579f63960a and Immich v3.4.2
+       (the Immich files are identical for v3.4.1); the library patches and
+       server/policy.xml were added to it then.
+  v4/  base-images commit 4a477e8fd23c and Immich v4.0.0-rc.1.

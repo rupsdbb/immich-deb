@@ -41,12 +41,12 @@ prune_workspace() {
   for v in "${old[@]}"; do
     echo "removing $v: source, application build and packages in out/ (the repository keeps its copies)"
     rm -rf "${WS:?}/src/immich-$v" "${WS:?}/build/app-$v" "${WS:?}/stage/immich-$v" "${WS:?}/tools/bin-$v"
-    rm -f "${WS:?}"/out/immich_"$v"-* "${WS:?}/state/uses-$v"
+    rm -f "${WS:?}"/out/immich_"$(debver "$v")"-* "${WS:?}/state/uses-$v"
     rm -f "${WS:?}"/logs/build-"$v"-*.log "${WS:?}"/logs/js-licenses-"$v"-* "${WS:?}"/logs/shlibdeps-"$v"-*
   done
   # Older revisions of a kept version: only the newest stays in out/ (this build's for $VERSION).
   for v in "${keep[@]}"; do
-    mapfile -t debs < <(find "$WS/out" -maxdepth 1 -name "immich_${v}-*_${DEB_ARCH}.deb" -printf '%f\n' | sort -V)
+    mapfile -t debs < <(find "$WS/out" -maxdepth 1 -name "immich_$(debver "$v")-*_${DEB_ARCH}.deb" -printf '%f\n' | sort -V)
     newest=""
     if [ "$v" = "$VERSION" ]; then newest=$(basename "$DEB"); elif [ ${#debs[@]} -gt 0 ]; then newest=${debs[-1]}; fi
     for f in "${debs[@]}"; do
@@ -70,7 +70,7 @@ prune_workspace() {
     find "$WS/logs" -maxdepth 1 -name "build-$v-*.log" -printf '%f\n' | sort -r | tail -n +6 \
       | while read -r f; do rm -f "${WS:?}/logs/$f"; done
     if [ "$v" = "$VERSION" ]; then rev=$DEB_VERSION
-    else rev=$(find "$WS/out" -maxdepth 1 -name "immich_${v}-*_${DEB_ARCH}.deb" -printf '%f\n' | sort -V | tail -1 \
+    else rev=$(find "$WS/out" -maxdepth 1 -name "immich_$(debver "$v")-*_${DEB_ARCH}.deb" -printf '%f\n' | sort -V | tail -1 \
                  | sed -E 's/^immich_([^_]+)_.*/\1/'); fi
     find "$WS/logs" -maxdepth 1 \( -name "js-licenses-$v-*" -o -name "shlibdeps-$v-*" \) -printf '%f\n' \
       | while read -r f; do

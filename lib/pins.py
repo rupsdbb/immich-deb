@@ -75,6 +75,14 @@ if bool(found["RESTIC"]) != bool(found["RESTIC_PROXY"]):
     sys.exit("Dockerfile: only one of restic / restic-proxy is copied; review the FUTO Backups packaging")
 emit("HAS_FUTO", 1 if found["RESTIC"] else 0)
 emit("HAS_NATIVE_CORE", 1 if (src / "native" / "native_core" / "NOTICES").is_file() else 0)
+# The server's Rust image module (@immich/native-core, Immich 4.0 on; replaces sharp). It is built
+# with the Rust release mise.lock names (installed through rustup there, so no URL or checksum).
+NATIVE_NODE = src / "native" / "crates" / "native_core_node" / "package.json"
+emit("HAS_NATIVE_NODE", 1 if NATIVE_NODE.is_file() else 0)
+rust = tools.get("rust") or [{}]
+emit("RUST_VERSION", rust[0].get("version", ""))
+if NATIVE_NODE.is_file() and not re.fullmatch(r"\d+\.\d+\.\d+", out["RUST_VERSION"]):
+    sys.exit(f"mise.lock: native/ needs Rust, but the rust version is {out['RUST_VERSION']!r}")
 
 pkg = json.loads((src / "server" / "package.json").read_text())
 emit("IMMICH_PKG_VERSION", pkg["version"])

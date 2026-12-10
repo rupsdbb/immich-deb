@@ -176,7 +176,11 @@ jobs:
           docker build -q -t immich-deb-test -f tests/debian13-systemd.Dockerfile tests
           docker run -d --name idt --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
             -v "$PWD:/kit" -v "$WS/out:/out:ro" immich-deb-test
-          docker exec idt systemctl is-system-running --wait || true
+          # Until systemd in the container answers at all (right after start it has no bus yet).
+          for _ in $(seq 60); do
+            case $(docker exec idt systemctl is-system-running --wait 2>/dev/null) in running|degraded) break ;; esac
+            sleep 1
+          done
           docker exec idt sh -c '. /etc/os-release && echo "$PRETTY_NAME, $(systemctl --version | head -n 1)"'
       - name: Install from a signed repository (publish --init, apt install)
         run: |

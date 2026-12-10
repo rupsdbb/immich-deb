@@ -1,0 +1,6 @@
+server: immich
+web: immich-web
+packages/cli: @immich/cli
+packages/sdk: @immich/sdk
+packages/plugin-sdk: @immich/plugin-sdk
+packages/plugin-core: @immich/plugin-core

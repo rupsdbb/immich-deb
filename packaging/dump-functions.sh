@@ -36,10 +36,12 @@ pg_running() { pg_q -c "SELECT 1" postgres >/dev/null 2>&1; }
 db_exists() { [ "$(pg_q -c "SELECT 1 FROM pg_database WHERE datname = 'immich'" postgres 2>/dev/null)" = 1 ]; }
 
 # The newest Immich release that has run on the database (Immich's own version_history
-# table), e.g. 3.4.2; empty if unknown.
+# table), e.g. 3.4.2; empty if unknown. In Debian form, like every other version these
+# functions compare: Immich's pre-releases (4.0.0-rc.1) become 4.0.0~rc.1, which sorts
+# before 4.0.0 and has no "-" that would be taken for a package revision.
 db_release() {
     pg_q -d immich -c 'SELECT version FROM version_history ORDER BY "createdAt" DESC LIMIT 1' \
-        2>/dev/null | sed 's/^v//'
+        2>/dev/null | sed 's/^v//; s/-/~/'
 }
 
 # dump_before_upgrade <old-version> <new-version>: dump database immich into

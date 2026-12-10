@@ -62,22 +62,26 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$VERSION" ] || usage 2
-[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like 3.4.2" >&2; exit 2; }
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "version must look like 3.4.2 (or 4.0.0-rc.1)" >&2; exit 2; }
+# Debian form of an upstream version: a release candidate sorts before its release
+# (4.0.0-rc.1 -> 4.0.0~rc.1), so the final 4.0.0 upgrades it.
+debver() { printf '%s' "${1/-rc./~rc.}"; }
+DEB_UPSTREAM=$(debver "$VERSION")
 [[ -z $REVISION || $REVISION =~ ^[1-9][0-9]*$ ]] || { echo "--revision must be a positive integer" >&2; exit 2; }
 [[ $PRUNE =~ ^[0-9]+$ ]] || { echo "--prune takes a number" >&2; exit 2; }
 
 # Build architecture = the machine's (native builds only; no cross-compiling).
 DEB_ARCH=$(dpkg --print-architecture)
 case $DEB_ARCH in
-  amd64) MISE_PLATFORM=linux-x64;   NODE_PLATFORM=linux-x64;   GNU_TRIPLET=x86_64-linux-gnu ;;
-  arm64) MISE_PLATFORM=linux-arm64; NODE_PLATFORM=linux-arm64; GNU_TRIPLET=aarch64-linux-gnu ;;
+  amd64) MISE_PLATFORM=linux-x64;   NODE_PLATFORM=linux-x64;   GNU_TRIPLET=x86_64-linux-gnu;  RUST_TRIPLE=x86_64-unknown-linux-gnu ;;
+  arm64) MISE_PLATFORM=linux-arm64; NODE_PLATFORM=linux-arm64; GNU_TRIPLET=aarch64-linux-gnu; RUST_TRIPLE=aarch64-unknown-linux-gnu ;;
   *) echo "unsupported architecture $DEB_ARCH (amd64 and arm64 are supported)" >&2; exit 2 ;;
 esac
 export OCI_ARCH=$DEB_ARCH
 
 # Build dependencies (Debian packages).
 NEED=(git curl ca-certificates xz-utils unzip file binutils jq python3 build-essential
-      dpkg-dev lintian gpg util-linux
+      dpkg-dev lintian gpg gpgv util-linux nasm
       cmake meson ninja-build pkg-config autoconf automake libtool libltdl-dev
       libbrotli-dev libde265-dev libexif-dev libexpat1-dev libglib2.0-dev libgsf-1-dev
       libjpeg62-turbo-dev liblcms2-dev libopenjp2-7-dev librsvg2-dev libspng-dev
@@ -210,7 +214,9 @@ if [ ! -d "$BI/server/sources" ]; then
   [ -d "$BI.part/server/sources" ] || die "base-images $BASE_IMAGES_REV has no server/sources"
   mv "$BI.part" "$BI"
 fi
-REVIEWED=$KIT/upstream-reviewed
+# One reviewed snapshot per major release (upstream-reviewed/v3, v4, ...), so accepting a new
+# major's recipes leaves the previous major buildable.
+REVIEWED=$KIT/upstream-reviewed/v${VERSION%%.*}
 if [ "$ACCEPT" = 1 ]; then
   py "$KIT/lib/drift.py" snapshot "$BI" "$SRC" "$REVIEWED"
   echo "recorded base-images ${BASE_IMAGES_REV:0:7} and Immich v$VERSION recipes as reviewed"
@@ -271,94 +277,41 @@ BUILD_PATH=$WS/tools/bin-$VERSION:$NODE_DIR/bin:$WS/tools/extism-$EXTISM_VERSION
 NPM_VERSION=$(jq -r .version "$NODE_DIR/lib/node_modules/npm/package.json")
 PATH=$BUILD_PATH node --version >/dev/null
 PATH=$BUILD_PATH pnpm --version | grep -qx "$PNPM_VERSION" || die "pnpm version mismatch"
-
-# ----------------------------------------------------------------------------- application
-APPB=$WS/build/app-$VERSION
-if [ "$CLEAN" = 1 ]; then
-  step "Cleaning previous build of $VERSION"
-  rm -rf "$APPB" "$WS/stage/immich-$VERSION" "$WS"/out/immich_"$VERSION"-*
-fi
-# The cached application build is reused only if it was built by these same commands.
-APP_RECIPE=$(sed -n '/^  step "Application build (pnpm/,/^  touch "\$APPB\/.done"/p' "$KIT/build-immich-deb.sh" \
-  | grep -v '^[[:space:]]*#' | sha256sum | cut -c1-16)   # comment lines do not count
-if [ -e "$APPB/.done" ] && [ ! -e "$APPB/.recipe" ]; then echo "$APP_RECIPE" > "$APPB/.recipe"; fi   # built before recipe tracking
-if [ -e "$APPB/.done" ] && [ "$(cat "$APPB/.recipe")" != "$APP_RECIPE" ]; then
-  echo "application build recipe changed: rebuilding $APPB"; rm -f "$APPB/.done"
-fi
-if [ ! -e "$APPB/.done" ]; then
-  step "Application build (pnpm, as in server/Dockerfile)"
-  rm -rf "$APPB"; mkdir -p "$APPB"
-  git -C "$SRC" checkout -q -- . && git -C "$SRC" clean -qfdx -e node_modules
-  (
-    cd "$SRC"
-    # Isolate pnpm/npm from the user's own configuration and caches: a global
-    # ~/.config/pnpm/config.yaml storeDir would otherwise win over the environment.
-    X=$WS/xdg; mkdir -p "$X"/{config,cache,data,state}
-    export XDG_CONFIG_HOME=$X/config XDG_CACHE_HOME=$X/cache XDG_DATA_HOME=$X/data XDG_STATE_HOME=$X/state
-    export npm_config_userconfig=$X/config/npmrc npm_config_cache=$X/cache/npm
-    export npm_config_store_dir=$WS/cache/pnpm-store pnpm_config_store_dir=$WS/cache/pnpm-store
-    export PATH=$BUILD_PATH CI=1 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PYTHONDONTWRITEBYTECODE=1
-    case "$(pnpm store path)" in
-      "$WS/cache/pnpm-store"*) ;;
-      *) die "pnpm would use store $(pnpm store path), not $WS/cache/pnpm-store" ;;
-    esac
-    retry 3 pnpm install --frozen-lockfile
-    pnpm --filter @immich/sdk build
-    pnpm --filter @immich/plugin-sdk build
-    pnpm --filter immich build
-    pnpm --filter immich --prod deploy "$APPB/server"
-    pnpm --filter immich-web build
-    pnpm --filter @immich/cli build
-    pnpm --filter @immich/cli --prod --no-optional deploy "$APPB/cli"
-    pnpm --filter @immich/plugin-core build
-  )
-  cp -a "$SRC/web/build" "$APPB/www"
-  mkdir -p "$APPB/plugins/immich-plugin-core"
-  cp -a "$SRC/packages/plugin-core/dist" "$APPB/plugins/immich-plugin-core/dist"
-  cp "$SRC/packages/plugin-core/manifest.json" "$APPB/plugins/immich-plugin-core/"
-  echo "$APP_RECIPE" > "$APPB/.recipe"
-  touch "$APPB/.done"
-else
-  step "Application build: cached ($APPB)"
-fi
-# The sharp the server itself depends on (pnpm links it as node_modules/sharp).
-SHARP_PKG=$(readlink -f "$APPB/server/node_modules/sharp")
-[ -f "$SHARP_PKG/package.json" ] || die "server/node_modules/sharp not found in the application build"
-SHARP_VERSION=$(jq -r .version "$SHARP_PKG/package.json")
-
-# ----------------------------------------------------------------------------- runtimes
-step "Jellyfin FFmpeg $FFMPEG_VERSION"
-FFDIR=$WS/build/ffmpeg-$FFMPEG_VERSION
-if ! cached "$FFDIR" "$FFMPEG_URL" "$FFMPEG_SHA256"; then
-  rm -rf "$FFDIR"; mkdir -p "$FFDIR/bin"
-  tar -xJf "$(fetch "$FFMPEG_URL" "$FFMPEG_SHA256")" -C "$FFDIR/bin"
-  [ -x "$FFDIR/bin/ffmpeg" ] && [ -x "$FFDIR/bin/ffprobe" ] || die "ffmpeg/ffprobe missing in archive"
-  echo "$FFMPEG_URL $FFMPEG_SHA256" > "$FFDIR/.done"
-fi
-"$FFDIR/bin/ffmpeg" -L 2>&1 | grep -q "GNU General Public License" || die "unexpected FFmpeg licence"
-
-if [ "$HAS_FUTO" = 1 ]; then
-  step "restic / restic-proxy"
-  RSDIR=$WS/build/restic-${RESTIC_DIGEST:7:12}-proxy-${RESTIC_PROXY_DIGEST:7:12}
-  if [ ! -e "$RSDIR/.done" ]; then
-    rm -rf "$RSDIR"; mkdir -p "$RSDIR/bin"
-    py "$KIT/lib/oci.py" extract "$RESTIC_IMAGE" "$RESTIC_DIGEST" "$RESTIC_PATH" "$RSDIR/bin/restic"
-    py "$KIT/lib/oci.py" extract "$RESTIC_PROXY_IMAGE" "$RESTIC_PROXY_DIGEST" "$RESTIC_PROXY_PATH" "$RSDIR/bin/restic-proxy"
-    chmod 0755 "$RSDIR"/bin/*
-    py "$KIT/lib/oci.py" label "$RESTIC_IMAGE" "$RESTIC_DIGEST" org.opencontainers.image.revision > "$RSDIR/restic-revision"
-    touch "$RSDIR/.done"
+# Rust, for the native module (Immich 4.0 on): the release mise.lock names, from the Rust
+# project's own archives (rustc, cargo, rust-std), each verified against its signature by the
+# Rust release key, pinned by fingerprint (mise.lock has no checksum: upstream uses rustup).
+RUST_KEY_FPR=108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+RUST_DIR=""
+if [ "$HAS_NATIVE_NODE" = 1 ]; then
+  RUST_DIR=$WS/tools/rust-$RUST_VERSION
+  if [ ! -e "$RUST_DIR/.done" ]; then
+    rm -rf "$RUST_DIR" "$RUST_DIR.part"; mkdir -p "$RUST_DIR.part"
+    G=$(mktemp -d); chmod 0700 "$G"
+    retry 3 curl -fsSL -o "$G/key.asc" https://static.rust-lang.org/rust-key.gpg.ascii
+    gpg --batch --quiet --homedir "$G" --import "$G/key.asc" 2>/dev/null
+    gpg --batch --homedir "$G" --export "$RUST_KEY_FPR" > "$G/rust.gpg"
+    [ -s "$G/rust.gpg" ] || die "the Rust release key $RUST_KEY_FPR is not in rust-key.gpg.ascii"
+    for c in rustc cargo rust-std; do
+      f=$c-$RUST_VERSION-$RUST_TRIPLE.tar.xz
+      [ -f "$WS/cache/dl/$f" ] || retry 3 curl -fsSL -o "$WS/cache/dl/$f" "https://static.rust-lang.org/dist/$f"
+      retry 3 curl -fsSL -o "$G/$f.asc" "https://static.rust-lang.org/dist/$f.asc"
+      gpgv --quiet --keyring "$G/rust.gpg" "$G/$f.asc" "$WS/cache/dl/$f" 2>/dev/null \
+        || { rm -f "$WS/cache/dl/$f"; die "signature check failed: $f"; }
+      tar -xJf "$WS/cache/dl/$f" -C "$G"
+      "$G/$c-$RUST_VERSION-$RUST_TRIPLE/install.sh" --prefix="$RUST_DIR.part" --disable-ldconfig >/dev/null
+    done
+    rm -rf "$G"; mv "$RUST_DIR.part" "$RUST_DIR"; touch "$RUST_DIR/.done"
   fi
-  RESTIC_VERSION=$("$RSDIR/bin/restic" version | awk '{print $2}')
-  RESTIC_REVISION=$(cat "$RSDIR/restic-revision")
-  RESTIC_PROXY_VERSION=${RESTIC_PROXY_TAG#v}
-  echo "restic $RESTIC_VERSION (futo-org/restic ${RESTIC_REVISION:-unknown}), restic-proxy $RESTIC_PROXY_VERSION"
-else
-  RSDIR=""; RESTIC_VERSION=none; RESTIC_REVISION=""; RESTIC_PROXY_VERSION=none
+  "$RUST_DIR/bin/rustc" --version | grep -q "^rustc $RUST_VERSION " || die "rustc is not $RUST_VERSION"
+  echo "Rust $RUST_VERSION (signed by $RUST_KEY_FPR)"
 fi
 
 # ----------------------------------------------------------------------------- image stack
+# Before the application: Immich 4.0's native module is compiled against this libvips.
 step "Image stack for base-images ${BASE_IMAGES_REV:0:7}"
-for n in libvips libheif libjxl libraw imagemagick; do
+LIBULTRAHDR_VERSION=none; HAS_ULTRAHDR=0; [ -f "$BI/server/sources/libultrahdr.json" ] && HAS_ULTRAHDR=1
+for n in libvips libheif libjxl libraw imagemagick libultrahdr; do
+  [ -f "$BI/server/sources/$n.json" ] || continue
   v=$(jq -r '.version // ""' "$BI/server/sources/$n.json"); declare "$(echo "${n^^}" | tr -cd 'A-Z')_VERSION=$v"
 done
 STACK=$WS/build/imagestack-${BASE_IMAGES_REV:0:12}
@@ -395,8 +348,108 @@ else
   echo "cached: $STACK"
   [ -f "$HEIC_SAMPLE" ] || cp "$HEIC_SRC" "$HEIC_SAMPLE"
 fi
+# ----------------------------------------------------------------------------- application
+APPB=$WS/build/app-$VERSION
+if [ "$CLEAN" = 1 ]; then
+  step "Cleaning previous build of $VERSION"
+  rm -rf "$APPB" "$WS/stage/immich-$VERSION" "$WS"/out/immich_"$DEB_UPSTREAM"-*
+fi
+# The cached application build is reused only if it was built by these same commands.
+APP_RECIPE=$(sed -n '/^  step "Application build (pnpm/,/^  touch "\$APPB\/.done"/p' "$KIT/build-immich-deb.sh" \
+  | grep -v '^[[:space:]]*#' | sha256sum | cut -c1-16)   # comment lines do not count
+# The native module is compiled against the image stack: a rebuilt stack rebuilds it.
+[ "$HAS_NATIVE_NODE" = 1 ] && APP_RECIPE=$APP_RECIPE-$(echo "$STACK $STACK_RECIPE" | sha256sum | cut -c1-8)
+if [ -e "$APPB/.done" ] && [ ! -e "$APPB/.recipe" ]; then echo "$APP_RECIPE" > "$APPB/.recipe"; fi   # built before recipe tracking
+if [ -e "$APPB/.done" ] && [ "$(cat "$APPB/.recipe")" != "$APP_RECIPE" ]; then
+  echo "application build recipe changed: rebuilding $APPB"; rm -f "$APPB/.done"
+fi
+if [ ! -e "$APPB/.done" ]; then
+  step "Application build (pnpm, as in server/Dockerfile)"
+  rm -rf "$APPB"; mkdir -p "$APPB"
+  git -C "$SRC" checkout -q -- . && git -C "$SRC" clean -qfdx -e node_modules
+  (
+    cd "$SRC"
+    # Isolate pnpm/npm from the user's own configuration and caches: a global
+    # ~/.config/pnpm/config.yaml storeDir would otherwise win over the environment.
+    X=$WS/xdg; mkdir -p "$X"/{config,cache,data,state}
+    export XDG_CONFIG_HOME=$X/config XDG_CACHE_HOME=$X/cache XDG_DATA_HOME=$X/data XDG_STATE_HOME=$X/state
+    export npm_config_userconfig=$X/config/npmrc npm_config_cache=$X/cache/npm
+    export npm_config_store_dir=$WS/cache/pnpm-store pnpm_config_store_dir=$WS/cache/pnpm-store
+    export PATH=$BUILD_PATH CI=1 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PYTHONDONTWRITEBYTECODE=1
+    case "$(pnpm store path)" in
+      "$WS/cache/pnpm-store"*) ;;
+      *) die "pnpm would use store $(pnpm store path), not $WS/cache/pnpm-store" ;;
+    esac
+    retry 3 pnpm install --frozen-lockfile
+    pnpm --filter @immich/sdk build
+    pnpm --filter @immich/plugin-sdk build
+    if [ "$HAS_NATIVE_NODE" = 1 ]; then
+      # As upstream's native stage, against the bundled libvips (rs-vips links it through
+      # pkg-config) in the build namespace; rpath and paths as for the other native code.
+      export CARGO_HOME=$WS/cache/cargo CARGO_NET_RETRY=5 CARGO_INCREMENTAL=0
+      export RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/immich/runtime/vips/lib --remap-path-prefix=$SRC=/usr/src/app --remap-path-prefix=$CARGO_HOME=/cargo"
+      in_ns "$STACK/prefix" env PATH="$RUST_DIR/bin:$PATH" PKG_CONFIG_PATH=/opt/immich/runtime/vips/lib/pkgconfig \
+        pnpm --filter @immich/native-core build
+      unset RUSTFLAGS
+    fi
+    pnpm --filter immich build
+    pnpm --filter immich --prod deploy "$APPB/server"
+    pnpm --filter immich-web build
+    pnpm --filter @immich/cli build
+    pnpm --filter @immich/cli --prod --no-optional deploy "$APPB/cli"
+    pnpm --filter @immich/plugin-core build
+  )
+  cp -a "$SRC/web/build" "$APPB/www"
+  mkdir -p "$APPB/plugins/immich-plugin-core"
+  cp -a "$SRC/packages/plugin-core/dist" "$APPB/plugins/immich-plugin-core/dist"
+  cp "$SRC/packages/plugin-core/manifest.json" "$APPB/plugins/immich-plugin-core/"
+  echo "$APP_RECIPE" > "$APPB/.recipe"
+  touch "$APPB/.done"
+else
+  step "Application build: cached ($APPB)"
+fi
+# The sharp the server itself depends on (pnpm links it as node_modules/sharp); Immich 4.0
+# replaced it with its native module.
+SHARP_PKG=""; SHARP_VERSION=none; HAS_SHARP=0
+if [ -n "$SHARP_RANGE" ]; then
+  SHARP_PKG=$(readlink -f "$APPB/server/node_modules/sharp")
+  [ -f "$SHARP_PKG/package.json" ] || die "server/node_modules/sharp not found in the application build"
+  SHARP_VERSION=$(jq -r .version "$SHARP_PKG/package.json"); HAS_SHARP=1
+fi
+[ "$HAS_SHARP" = 1 ] || [ "$HAS_NATIVE_NODE" = 1 ] || die "v$VERSION has neither sharp nor the native module"
+
+# ----------------------------------------------------------------------------- runtimes
+step "Jellyfin FFmpeg $FFMPEG_VERSION"
+FFDIR=$WS/build/ffmpeg-$FFMPEG_VERSION
+if ! cached "$FFDIR" "$FFMPEG_URL" "$FFMPEG_SHA256"; then
+  rm -rf "$FFDIR"; mkdir -p "$FFDIR/bin"
+  tar -xJf "$(fetch "$FFMPEG_URL" "$FFMPEG_SHA256")" -C "$FFDIR/bin"
+  [ -x "$FFDIR/bin/ffmpeg" ] && [ -x "$FFDIR/bin/ffprobe" ] || die "ffmpeg/ffprobe missing in archive"
+  echo "$FFMPEG_URL $FFMPEG_SHA256" > "$FFDIR/.done"
+fi
+"$FFDIR/bin/ffmpeg" -L 2>&1 | grep -q "GNU General Public License" || die "unexpected FFmpeg licence"
+
+if [ "$HAS_FUTO" = 1 ]; then
+  step "restic / restic-proxy"
+  RSDIR=$WS/build/restic-${RESTIC_DIGEST:7:12}-proxy-${RESTIC_PROXY_DIGEST:7:12}
+  if [ ! -e "$RSDIR/.done" ]; then
+    rm -rf "$RSDIR"; mkdir -p "$RSDIR/bin"
+    py "$KIT/lib/oci.py" extract "$RESTIC_IMAGE" "$RESTIC_DIGEST" "$RESTIC_PATH" "$RSDIR/bin/restic"
+    py "$KIT/lib/oci.py" extract "$RESTIC_PROXY_IMAGE" "$RESTIC_PROXY_DIGEST" "$RESTIC_PROXY_PATH" "$RSDIR/bin/restic-proxy"
+    chmod 0755 "$RSDIR"/bin/*
+    py "$KIT/lib/oci.py" label "$RESTIC_IMAGE" "$RESTIC_DIGEST" org.opencontainers.image.revision > "$RSDIR/restic-revision"
+    touch "$RSDIR/.done"
+  fi
+  RESTIC_VERSION=$("$RSDIR/bin/restic" version | awk '{print $2}')
+  RESTIC_REVISION=$(cat "$RSDIR/restic-revision")
+  RESTIC_PROXY_VERSION=${RESTIC_PROXY_TAG#v}
+  echo "restic $RESTIC_VERSION (futo-org/restic ${RESTIC_REVISION:-unknown}), restic-proxy $RESTIC_PROXY_VERSION"
+else
+  RSDIR=""; RESTIC_VERSION=none; RESTIC_REVISION=""; RESTIC_PROXY_VERSION=none
+fi
+
 SHARPB=$STACK/sharp-$SHARP_VERSION-node$NODE_VERSION
-if [ ! -e "$SHARPB/.done" ]; then
+if [ "$HAS_SHARP" = 1 ] && [ ! -e "$SHARPB/.done" ]; then
   rm -rf "$SHARPB"
   in_ns "$STACK/prefix" bash "$KIT/lib/build-image-stack.sh" sharp "$SHARP_PKG" "$NODE_DIR" "$SHARPB"
   touch "$SHARPB/.done"
@@ -474,20 +527,21 @@ FPR=$( { echo "$IMMICH_COMMIT"; py "$KIT/lib/pins.py" "$SRC" "$MISE_PLATFORM"; e
            lib/js-license-inventory.mjs -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum | cut -c1-16)
 LAST_VERSION=""; LAST_REVISION=""; LAST_FPR=""
 [ -f "$WS/state/last.env" ] && . "$WS/state/last.env"
+LAST_DEB=""; [ -z "$LAST_VERSION" ] || LAST_DEB=$(debver "$LAST_VERSION")-$LAST_REVISION
 if [ -n "$REVISION" ]; then :
 elif [ -z "$LAST_VERSION" ] || [ "$VERSION" != "$LAST_VERSION" ]; then REVISION=1
 elif [ "$FPR" = "$LAST_FPR" ]; then REVISION=$LAST_REVISION
 else REVISION=$((LAST_REVISION + 1)); fi
-DEB_VERSION=$VERSION-$REVISION
-if [ -n "$LAST_VERSION" ] && dpkg --compare-versions "$DEB_VERSION" lt "$LAST_VERSION-$LAST_REVISION"; then
-  die "$DEB_VERSION is older than the last build $LAST_VERSION-$LAST_REVISION in this workspace"
+DEB_VERSION=$DEB_UPSTREAM-$REVISION
+if [ -n "$LAST_VERSION" ] && dpkg --compare-versions "$DEB_VERSION" lt "$LAST_DEB"; then
+  die "$DEB_VERSION is older than the last build $LAST_DEB in this workspace"
 fi
-if [ "$DEB_VERSION" = "$LAST_VERSION-$LAST_REVISION" ] && [ "$FPR" != "$LAST_FPR" ]; then
+if [ "$DEB_VERSION" = "$LAST_DEB" ] && [ "$FPR" != "$LAST_FPR" ]; then
   die "the inputs changed since $DEB_VERSION was built, so the package would differ under the same
   version (apt and the publish script reject that); use --revision $((LAST_REVISION + 1)) or leave --revision out"
 fi
-echo "package version $DEB_VERSION (inputs $FPR; last build ${LAST_VERSION:-none}${LAST_REVISION:+-$LAST_REVISION})"
-if [ ${#MESSAGES[@]} -gt 0 ] && [ "$DEB_VERSION" = "$LAST_VERSION-$LAST_REVISION" ]; then
+echo "package version $DEB_VERSION (inputs $FPR; last build ${LAST_DEB:-none})"
+if [ ${#MESSAGES[@]} -gt 0 ] && [ "$DEB_VERSION" = "$LAST_DEB" ]; then
   die "--message needs a new changelog entry, but nothing changed since $DEB_VERSION; add --revision $((REVISION + 1))"
 fi
 
@@ -514,10 +568,23 @@ PYEOF
 for v in VERSION DEB_VERSION IMMICH_COMMIT NODE_VERSION NPM_VERSION FFMPEG_VERSION FFMPEG_COMMIT FFMPEG_SHA256 \
          FDK_COMMIT RESTIC_VERSION RESTIC_PROXY_VERSION RESTIC_PROXY_TAG BASE_IMAGE_TAG BASE_IMAGES_REV \
          LIBVIPS_VERSION LIBHEIF_VERSION LIBJXL_VERSION LIBRAW_VERSION IMAGEMAGICK_VERSION SHARP_VERSION \
+         LIBULTRAHDR_VERSION RUST_VERSION \
          NATURAL_EARTH_VERSION DATE MAINTAINER DIST COPYRIGHT_YEARS DEB_ARCH DB_EXTENSIONS; do
   export "TPL_$v=${!v}"
 done
-export TPL_HAS_FUTO=$HAS_FUTO TPL_HAS_NATIVE_CORE=$HAS_NATIVE_CORE
+# The image stack's licences (DEP-5 License field): libultrahdr adds Apache-2.0.
+TPL_IMAGE_STACK_LICENSE="LGPL-2+ and LGPL-3+ and (LGPL-2.1 or CDDL-1.0) and BSD-3-clause and ImageMagick"
+[ "$HAS_ULTRAHDR" = 1 ] && TPL_IMAGE_STACK_LICENSE="$TPL_IMAGE_STACK_LICENSE and Apache-2.0"
+export TPL_IMAGE_STACK_LICENSE
+export TPL_HAS_FUTO=$HAS_FUTO TPL_HAS_NATIVE_CORE=$HAS_NATIVE_CORE TPL_HAS_SHARP=$HAS_SHARP \
+       TPL_HAS_NATIVE_NODE=$HAS_NATIVE_NODE TPL_HAS_ULTRAHDR=$HAS_ULTRAHDR
+# Immich 4.0 takes saved settings from IMMICH_CONFIG_* variables (and locks them in the web
+# interface); earlier releases had only a few dedicated variables.
+if grep -q "^export const CONFIG_ENV_PREFIX = 'IMMICH_CONFIG_';" "$SRC/server/src/constants.ts"; then
+  export TPL_HAS_CONFIG_ENV=1 TPL_HAS_LEGACY_ENV=0
+else
+  export TPL_HAS_CONFIG_ENV=0 TPL_HAS_LEGACY_ENV=1
+fi
 # Shared by preinst and the helpers in /usr/libexec/immich (preinst cannot source a file).
 TPL_DUMP_FUNCTIONS=$(cat "$KIT/packaging/dump-functions.sh"); export TPL_DUMP_FUNCTIONS
 export TPL_IMMICH_VERSION=$VERSION TPL_FDK_COMMIT_SHORT=${FDK_COMMIT:0:8} \
@@ -538,7 +605,7 @@ open(sys.argv[1], "w").write("\n".join(lines[:i] + extra + lines[i:]))
 PYEOF
     rm -f "$CHANGELOG.msg"
   fi
-elif [ "$DEB_VERSION" = "$LAST_VERSION-$LAST_REVISION" ]; then
+elif [ "$DEB_VERSION" = "$LAST_DEB" ]; then
   cp "$WS/state/changelog" "$CHANGELOG"        # identical inputs: unchanged changelog
 else
   {
@@ -585,7 +652,8 @@ install -m 0644 "$GEO/SHA256SUMS" "$O/build/geodata/SOURCE-SHA256SUMS"
 # libraries when there is no command-line tool to ask (it runs "magick --version", which the
 # package does not ship: ImageMagick is a libvips loader here). Same "sources" layout as the
 # Docker image's file, from the same base-images recipe the stack is built from.
-for n in libvips libheif libjxl libraw imagemagick; do
+for n in libvips libheif libjxl libraw imagemagick libultrahdr; do
+  [ -f "$BI/server/sources/$n.json" ] || continue
   jq -c --arg n "$n" '{name: $n, version: (.version // "")}' "$BI/server/sources/$n.json"
 done | jq -s '{sources: .}' > "$O/build/build-lock.json"
 chmod 0644 "$O/build/build-lock.json"
@@ -609,17 +677,24 @@ cp -a "$STACK/prefix" "$O/runtime/vips"
 [ -f "$O/runtime/vips/etc/ImageMagick-7/policy.xml" ] || die "ImageMagick's policy.xml not found in the image stack"
 install -m 0644 "$BI/server/policy.xml" "$O/runtime/vips/etc/ImageMagick-7/policy.xml"
 
-# sharp: our binding; remove the prebuilt binding and its limited libvips
-SP=$O/app/server/node_modules/.pnpm/${SHARP_PKG#"$APPB"/server/node_modules/.pnpm/}
-[ -d "$SP" ] || die "sharp package not found in the staging tree ($SP)"
-install -d -m 0755 "$SP/src/build/Release"
-install -m 0644 "$SHARPB"/sharp-*.node "$SP/src/build/Release/"
-find "$O/app/server/node_modules" -path '*/@img/*' \( -name 'sharp-linux*' -o -name 'sharp-libvips-linux*' -o -name 'sharp-wasm32' \) -type l -delete
-rm -rf "$O"/app/server/node_modules/.pnpm/@img+sharp-linux* "$O"/app/server/node_modules/.pnpm/@img+sharp-libvips-linux*
+if [ "$HAS_SHARP" = 1 ]; then
+  # sharp: our binding; remove the prebuilt binding and its limited libvips
+  SP=$O/app/server/node_modules/.pnpm/${SHARP_PKG#"$APPB"/server/node_modules/.pnpm/}
+  [ -d "$SP" ] || die "sharp package not found in the staging tree ($SP)"
+  install -d -m 0755 "$SP/src/build/Release"
+  install -m 0644 "$SHARPB"/sharp-*.node "$SP/src/build/Release/"
+  find "$O/app/server/node_modules" -path '*/@img/*' \( -name 'sharp-linux*' -o -name 'sharp-libvips-linux*' -o -name 'sharp-wasm32' \) -type l -delete
+  rm -rf "$O"/app/server/node_modules/.pnpm/@img+sharp-linux* "$O"/app/server/node_modules/.pnpm/@img+sharp-libvips-linux*
+fi
 
 # prebuilds that can never load on this Debian architecture (glibc), build intermediates, bytecode
 find "$O/app" -type d -path '*/prebuilds/*' -prune ! -name "$NODE_PLATFORM" -exec rm -rf {} +
 find "$O/app" -type f -name '*.musl.node' -delete
+# napi-rs packages that bundle every platform's binary as <name>.<os>-<arch>[-<abi>].node
+# (Immich 4.0's @immich/walkrs): keep only this platform's glibc build.
+find "$O/app" -type f -regextype posix-extended \
+  -regex '.*\.(linux|darwin|win32|android|freebsd|openbsd|sunos)-[a-z0-9]+(-[a-z]+)?\.node' \
+  ! -name "*.$NODE_PLATFORM-gnu.node" ! -name "*.$NODE_PLATFORM.node" -delete
 find "$O/app" -type d -path '*/better-sqlite3/build/Release/obj.target' -prune -exec rm -rf {} +
 find "$O/app" -type f -path '*/better-sqlite3/build/Release/test_extension.node' -delete
 find "$O/app" -type d -name __pycache__ -prune -exec rm -rf {} +
@@ -651,15 +726,27 @@ install -m 0644 "$KIT"/packaging/immich-tls-renew.{service,timer} "$ST/usr/lib/s
 # start scripts (DB_PASSWORD_FILE, CPU_CORES, ...).
 ENVDTO=$O/app/server/dist/dtos/env.dto.js
 [ -f "$ENVDTO" ] || die "$ENVDTO missing: Immich's environment schema moved (check-settings depends on it)"
+sed -n '/^export const DEPRECATED_CONFIG_VARIABLES = {/,/^};/p' "$O/app/server/dist/constants.js" |
+  sed -n "s/^ *\([A-Z][A-Z0-9_]*\): '\([A-Z][A-Z0-9_]*\)',\{0,1\}\$/\1 \2/p" > "$WS/renamed-settings"
 {
   sed -n '/EnvSchema = /,/meta(/p' "$ENVDTO" | grep -oE '^[[:space:]]+[A-Z][A-Z0-9_]+:' | tr -d ' :'
   grep -rhoE 'process\.env\.[A-Z][A-Z0-9_]+' --include='*.js' "$O/app/server/dist" | sed 's/^process\.env\.//'
   grep -ohE '\$\{?[A-Z][A-Z0-9_]+' "$O/app/server/bin/start.sh" "$O/app/server/bin/get-cpus.sh" | tr -d '${'
   grep -oE 'read_file_and_export "[A-Z0-9_]+"' "$O/app/server/bin/start.sh" | cut -d'"' -f2
+  # Immich 4.0: every saved setting can be given as IMMICH_CONFIG_<PATH> (Immich checks those
+  # names itself at startup), and a few older names still work as deprecated aliases.
+  if grep -q "^export const CONFIG_ENV_PREFIX = 'IMMICH_CONFIG_';" "$O/app/server/dist/constants.js"; then
+    echo 'IMMICH_CONFIG_*'
+  fi
+  cut -d' ' -f1 "$WS/renamed-settings"
 } | sort -u > "$ST/usr/share/immich/known-settings"
+if grep -qx 'IMMICH_CONFIG_\*' "$ST/usr/share/immich/known-settings" && [ ! -s "$WS/renamed-settings" ]; then
+  die "no deprecated setting names found in server/dist/constants.js; its format changed? (check-settings depends on it)"
+fi
+[ -s "$WS/renamed-settings" ] && install -m 0644 "$WS/renamed-settings" "$ST/usr/share/immich/renamed-settings"
 nknown=$(grep -cE '^(IMMICH|DB|REDIS)_' "$ST/usr/share/immich/known-settings")
 [ "$nknown" -ge 40 ] || die "only $nknown Immich settings found in $ENVDTO; its format changed? (check-settings depends on it)"
-for k in IMMICH_MEDIA_LOCATION IMMICH_HOST IMMICH_PORT IMMICH_MACHINE_LEARNING_ENABLED DB_HOSTNAME DB_PORT \
+for k in IMMICH_MEDIA_LOCATION IMMICH_HOST IMMICH_PORT DB_HOSTNAME DB_PORT \
          DB_PASSWORD DB_PASSWORD_FILE DB_VECTOR_EXTENSION REDIS_HOSTNAME REDIS_PORT REDIS_DBINDEX; do
   grep -qx "$k" "$ST/usr/share/immich/known-settings" || die "known settings lack $k (check-settings would flag it)"
 done
@@ -700,7 +787,9 @@ broken=$(find -L "$ST" -type l | wc -l); [ "$broken" = 0 ] || die "$broken broke
 step "Dependencies"
 TD=$(mktemp -d); mkdir "$TD/debian"; printf 'Source: immich\n\nPackage: immich\nArchitecture: %s\n' "$DEB_ARCH" > "$TD/debian/control"
 mapfile -t ELFS < <(find "$O" -type f -exec file {} + | grep -E ': +ELF' | cut -d: -f1)
-SHLIBS=$(cd "$TD" && dpkg-shlibdeps -O -l"$O/runtime/vips/lib" -l"$O/runtime/vips/lib/vips-modules-${LIBVIPS_VERSION%.*}" "${ELFS[@]}" 2>"$WS/logs/shlibdeps-$DEB_VERSION.log" | sed -n 's/^shlibs:Depends=//p')
+SHLIBS=$(cd "$TD" && dpkg-shlibdeps -O -l"$O/runtime/vips/lib" -l"$O/runtime/vips/lib/vips-modules-${LIBVIPS_VERSION%.*}" "${ELFS[@]}" 2>"$WS/logs/shlibdeps-$DEB_VERSION.log" | sed -n 's/^shlibs:Depends=//p') || {
+  grep -E 'error:' "$WS/logs/shlibdeps-$DEB_VERSION.log" | head -20 >&2
+  die "dpkg-shlibdeps failed (full log: $WS/logs/shlibdeps-$DEB_VERSION.log)"; }
 rm -rf "$TD"
 [ -n "$SHLIBS" ] || die "dpkg-shlibdeps produced no dependencies"
 # Vector extensions: the version ranges Immich accepts (server/src/constants.ts) replace any
@@ -725,7 +814,7 @@ step "Smoke test of the staged tree (mounted at /opt/immich in a private namespa
 [ -f "$HEIC_SAMPLE" ] || die "sample $HEIC_SAMPLE missing (delete $STACK to rebuild the image stack)"
 unshare -rm sh -c 'mount -t tmpfs tmpfs /opt && mkdir -p /opt/immich &&
   mount --bind "$0" /opt/immich && exec "$@"' "$O" \
-  bash "$KIT/lib/smoke-test.sh" "$LIBVIPS_VERSION" "$HEIC_SAMPLE" "$HAS_FUTO" || die "smoke test failed"
+  bash "$KIT/lib/smoke-test.sh" "$LIBVIPS_VERSION" "$HEIC_SAMPLE" "$HAS_FUTO" "$HAS_SHARP" || die "smoke test failed"
 
 # ----------------------------------------------------------------------------- build
 step "Building the package"

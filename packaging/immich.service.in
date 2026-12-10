@@ -22,9 +22,6 @@ Environment=IMMICH_SOURCE_COMMIT=@IMMICH_COMMIT@
 # server/bin last, as in Immich's Docker image: start.sh finds get-cpus.sh there and sizes
 # Node's thread pool (UV_THREADPOOL_SIZE) to the CPUs on machines with more than 4.
 Environment=PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/opt/immich/runtime/restic/bin:/usr/bin:/bin:/opt/immich/app/server/bin
-# Machine learning (faces, smart search, OCR) is off by default: the ML service is not
-# part of this package. Override in immich.env or in Administration -> Settings.
-Environment=IMMICH_MACHINE_LEARNING_ENABLED=false
 # Same default as the package's scripts (immich.env sets it; this only matters if removed there).
 Environment=IMMICH_MEDIA_LOCATION=/var/lib/immich/media
 EnvironmentFile=-/etc/immich/immich.env

@@ -43,18 +43,27 @@ Machine learning and OCR (off by default)
   learning is switched off by default. Without that, every upload would log
   errors trying to reach the Docker hostname immich-machine-learning.
 
-  The ML master switch defaults through IMMICH_MACHINE_LEARNING_ENABLED=false
-  in immich.service. OCR is also saved as off on first install, by
-  /usr/libexec/immich/apply-defaults, so enabling ML later does not turn OCR
-  on as well.
+  Both the ML master switch and OCR are saved as off, once, by
+  /usr/libexec/immich/apply-defaults, unless the administrator has already
+  chosen. They are saved settings, not environment variables, so they stay
+  changeable in the web interface; OCR is saved separately, so enabling ML
+  later does not turn OCR on as well.
 
   To use ML, run the immich-machine-learning service somewhere and then
   either:
     - in Administration -> Settings -> Machine Learning, switch it on, set
       the URL, and choose which features to use; or
+@IF_LEGACY_ENV@
     - add IMMICH_MACHINE_LEARNING_ENABLED=true and
       IMMICH_MACHINE_LEARNING_URL=http://host:3003 to
       /etc/immich/immich.env and restart immich.
+@ENDIF_LEGACY_ENV@
+@IF_CONFIG_ENV@
+    - add IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=true and
+      IMMICH_CONFIG_MACHINE_LEARNING_URLS=http://host:3003 to
+      /etc/immich/immich.env and restart immich. Settings given as
+      IMMICH_CONFIG_* variables are locked in the web interface.
+@ENDIF_CONFIG_ENV@
 
 Sandbox and ImageMagick policy
   immich.service runs Immich in a systemd sandbox: the filesystem is

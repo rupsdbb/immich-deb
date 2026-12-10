@@ -7,7 +7,11 @@
 # NODE_OPTIONS, proxies, ...) belong to the system or the runtime and are left alone. The
 # known names come from the installed release itself (/usr/share/immich/known-settings,
 # written by the package build from Immich's environment schema, the names its server reads
-# and those of its start script). Run as root; the package runs it on every upgrade.
+# and those of its start script; a line ending in * accepts every name with that prefix,
+# such as Immich 4.0's IMMICH_CONFIG_*, which Immich checks itself at startup). Deprecated
+# names that still work (/usr/share/immich/renamed-settings: old and new name per line) are
+# listed with their new name but do not count as unknown. Run as root; the package runs it
+# on every upgrade.
 #
 #   /usr/libexec/immich/check-settings [--quiet]
 #
@@ -16,8 +20,24 @@ ENV=/etc/immich/immich.env
 KNOWN=/usr/share/immich/known-settings
 [ -r "$KNOWN" ] || { echo "check-settings: $KNOWN missing" >&2; exit 2; }
 [ -r "$ENV" ] || { echo "check-settings: cannot read $ENV (run as root)" >&2; exit 2; }
-unknown=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(\(IMMICH\|DB\|REDIS\)_[A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$ENV" |
-    sort -u | while read -r k; do grep -qx "$k" "$KNOWN" || printf '%s\n' "$k"; done)
+RENAMED=/usr/share/immich/renamed-settings
+names=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\(\(IMMICH\|DB\|REDIS\)_[A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$ENV" | sort -u)
+prefixes=$(sed -n 's/\*$//p' "$KNOWN")
+known() {
+    grep -qx "$1" "$KNOWN" && return 0
+    for p in $prefixes; do
+        case $1 in "$p"*) return 0 ;; esac
+    done
+    return 1
+}
+unknown=$(for k in $names; do known "$k" || printf '%s\n' "$k"; done)
+renamed=$([ -r "$RENAMED" ] && for k in $names; do
+    awk -v k="$k" '$1 == k { print "  " $1 " -> " $2 }' "$RENAMED"
+done)
+if [ -n "$renamed" ]; then
+    echo "immich: $ENV uses deprecated setting names; they still work, but use the new names:" >&2
+    printf '%s\n' "$renamed" >&2
+fi
 if [ -z "$unknown" ]; then
     [ "${1:-}" = --quiet ] || echo "check-settings: every Immich setting in $ENV is known to this release"
     exit 0

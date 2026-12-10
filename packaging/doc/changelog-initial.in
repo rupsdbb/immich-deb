@@ -22,18 +22,24 @@ immich (@DEB_VERSION@) @DIST@; urgency=medium
   * Build Immich's image stack from source into /opt/immich/runtime/vips:
     libvips @LIBVIPS_VERSION@, libheif with libde265 HEVC decoding, libjxl, LibRaw,
     ImageMagick and jpegli, with the revisions and flags of upstream's
-    base image. Compile sharp against it. This adds HEIC, JPEG XL and
+    base image.
+@IF_SHARP@
+  * Compile sharp against the image stack. This adds HEIC, JPEG XL and
     camera RAW support, which sharp's prebuilt libvips lacks. Remove the
     sharp prebuilts so a broken binding fails loudly.
+@ENDIF_SHARP@
+@IF_NATIVE_NODE@
+  * Compile Immich's native image module (@immich/native-core, Rust
+    @RUST_VERSION@) against the image stack, as Immich's Docker build does.
+@ENDIF_NATIVE_NODE@
   * postinst: enable immich.service on first installation only, so a later
     `systemctl disable` is respected. Start it on configure when it is
     enabled, which also covers reinstalling after `apt remove` and
     restarting it after an upgrade. A disabled service is never started.
-  * Turn machine learning off by default
-    (IMMICH_MACHINE_LEARNING_ENABLED=false in immich.service), since the
-    ML service is not packaged. Add /usr/lib/immich/apply-defaults, run once
-    from postinst, which saves OCR as off unless the administrator already
-    chose a setting.
+  * Turn machine learning and OCR off by default, since the ML service is
+    not packaged. /usr/libexec/immich/apply-defaults, run from postinst,
+    saves each as off once unless the administrator already chose a
+    setting, so both stay changeable in the web interface.
   * Upgrade safety: dump the database before every upgrade to a different
     Immich release (preinst), refuse to install an older Immich release,
     depend on the VectorChord/pgvector versions Immich supports, and update

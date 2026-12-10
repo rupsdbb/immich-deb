@@ -5,8 +5,9 @@
 # /opt/immich/runtime/vips is a bind mount of a cache directory in the workspace.
 #
 #   build-image-stack.sh libs  <base-images-server-sources-dir> <src-cache-dir>
-#       jpegli, libheif (+libde265), libjxl, libraw, ImageMagick, libvips; revisions,
-#       flags and patches as in immich-app/base-images server/Dockerfile.
+#       libultrahdr (when the base image has it), jpegli, libheif (+libde265), libjxl, libraw,
+#       ImageMagick, libvips; revisions, flags and patches as in immich-app/base-images
+#       server/Dockerfile.
 #   build-image-stack.sh sharp <sharp-package-dir> <node-dir> <out-dir>
 #       compile sharp against the libvips in the prefix (SHARP_FORCE_GLOBAL_LIBVIPS).
 set -euo pipefail
@@ -35,12 +36,38 @@ libs() {
     printf '%s %s %s\n' "$1" "$(git -C "$d" rev-parse HEAD)" "$(jq -r '.version // .branch // ""' "$base/$1.json")" >> "$PREFIX/REVISIONS"
   }
   : > "$PREFIX/REVISIONS"
+  # Patches in the order, and with the flags (-3), of upstream's own source script: later ones
+  # may depend on earlier ones, so the alphabetical order of the directory is not enough.
+  patches() {  # name -> apply <name>-patches/* in the checkout in the current directory
+    local line flags f n=0
+    while read -r line; do
+      flags=$(sed -E 's/^git apply (.*)\.\.\/'"$1"'-patches\/.*/\1/' <<<"$line")
+      f=$(sed -E 's/.*\.\.\/'"$1"'-patches\/([^ #]+).*/\1/' <<<"$line")
+      [ -f "$base/$1-patches/$f" ] || { echo "$1.sh applies $f, which is missing" >&2; return 1; }
+      # shellcheck disable=SC2086  # flags are separate words (-3)
+      git apply $flags "$base/$1-patches/$f"; n=$((n + 1))
+    done < <(grep -E '^git apply .*\.\./'"$1"'-patches/' "$base/$1.sh")
+    [ "$n" = "$(find "$base/$1-patches" -name '*.patch' 2>/dev/null | wc -l)" ] \
+      || { echo "$1.sh does not apply every patch in $1-patches/" >&2; return 1; }
+  }
+
+  # Ultra HDR (Immich 4.0 on). Built first, like upstream's own stage from the plain base image:
+  # against Debian's libjpeg-turbo headers; at run time its libjpeg.so.62 is jpegli's.
+  if [ -f "$base/libultrahdr.json" ]; then
+    echo "=== libultrahdr"
+    fetch libultrahdr google/libultrahdr "$(rev libultrahdr)"
+    ( cd "$src/libultrahdr"
+      cmake -S . -B build "${CMAKE_COMMON[@]}" -DCMAKE_BUILD_TYPE=Release -DUHDR_BUILD_EXAMPLES=OFF \
+        -DUHDR_BUILD_TESTS=OFF -DUHDR_BUILD_BENCHMARK=OFF -DUHDR_BUILD_FUZZERS=OFF \
+        -DUHDR_BUILD_JAVA=OFF -DUHDR_ENABLE_HEIF=OFF >/dev/null
+      cmake --build build -j"$J" >/dev/null && cmake --install build >/dev/null )
+  fi
 
   echo "=== jpegli"
   fetch jpegli google/jpegli "$(rev jpegli)"
   ( cd "$src/jpegli"
     git submodule -q update --init --depth 1 --recommend-shallow third_party/libjpeg-turbo
-    for p in "$base"/jpegli-patches/*.patch; do [ -e "$p" ] && git apply -3 "$p"; done
+    patches jpegli
     cmake -S . -B build "${CMAKE_COMMON[@]}" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
       -DJPEGLI_ENABLE_DOXYGEN=OFF -DJPEGLI_ENABLE_MANPAGES=OFF -DJPEGLI_ENABLE_BENCHMARK=OFF \
       -DJPEGLI_ENABLE_TOOLS=OFF -DJPEGLI_ENABLE_DEVTOOLS=OFF -DJPEGLI_ENABLE_FUZZERS=OFF \
@@ -97,13 +124,13 @@ libs() {
   echo "=== libvips"
   fetch libvips libvips/libvips "$(rev libvips)"
   ( cd "$src/libvips"
-    for p in "$base"/libvips-patches/*.patch; do [ -e "$p" ] && git apply "$p"; done
+    patches libvips
     meson setup build --prefix="$PREFIX" --buildtype=release --libdir=lib \
       -Dintrospection=disabled -Dtiff=disabled >/dev/null
     meson compile -C build >/dev/null && meson install -C build >/dev/null )
 
   # licence texts, kept with the prefix so staging can copy them
-  for d in jpegli libheif libjxl libraw imagemagick libvips; do
+  for d in libultrahdr jpegli libheif libjxl libraw imagemagick libvips; do
     for f in LICENSE LICENSE.txt COPYING COPYING.txt LICENSE.CDDL LICENSE.LGPL PATENTS; do
       [ -f "$src/$d/$f" ] && install -D -m 0644 "$src/$d/$f" "$PREFIX/share/licenses/$d/$f"
     done

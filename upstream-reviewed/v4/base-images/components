@@ -1,0 +1,14 @@
+imagemagick
+jpegli
+libheif
+libjxl
+libraw
+libultrahdr
+libvips
+jpegli-patches/jpegli-empty-dht-marker.patch
+jpegli-patches/jpegli-icc-warning.patch
+jpegli-patches/jpegli-marker-list-order.patch
+libvips-patches/libvips-dcrawload-preview-unpack.patch
+libvips-patches/libvips-uhdr2scrgb-gamut.patch
+libvips-patches/libvips-uhdrload-base-options.patch
+libvips-patches/libvips-uhdrsave-gainmap-keep.patch

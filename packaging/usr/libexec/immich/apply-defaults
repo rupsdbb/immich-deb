@@ -2,18 +2,34 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Apply this package's default Immich settings once per installation.
 #
-# Machine learning as a whole is switched off through IMMICH_MACHINE_LEARNING_ENABLED=false
-# in immich.service (an overridable default). OCR has no environment switch, so its default
-# is stored as a saved setting, which keeps it off if machine learning is enabled later.
-# Settings the administrator has already chosen are never changed, and this runs only once
-# (marker file), so later changes in Administration -> Settings are respected.
+# The machine-learning service is not part of this package, so machine learning (the
+# master switch) and OCR are saved as off. They are stored as saved settings, as if chosen
+# in Administration -> Settings, so they stay changeable there: an environment variable
+# would lock them (Immich 4.0 locks every setting given by IMMICH_CONFIG_* or its
+# deprecated names). OCR is saved separately so that switching machine learning on later
+# does not turn OCR on with it.
+# A setting the administrator has already chosen is never changed, and each default is
+# applied only once (one marker file each), so later changes are respected.
+#
+#   /usr/libexec/immich/apply-defaults [--no-wait]
+#
+# --no-wait: do nothing (silently) if Immich has not created its schema yet; postinst uses
+# it before starting Immich, so an upgraded server starts with the defaults in place.
 set -eu
 # Debian's pg_wrapper would otherwise pick the cluster on port 5432 (see postgresql-setup).
 PGCLUSTER=17/main
 export PGCLUSTER
 
-MARKER=/etc/immich/.package-defaults-v1
-[ -f "$MARKER" ] && exit 0
+# marker file, JSON path of the setting (saved as false)
+DEFAULTS="
+/etc/immich/.package-defaults-v1 machineLearning,ocr,enabled
+/etc/immich/.package-defaults-v2 machineLearning,enabled
+"
+
+pending=$(printf '%s\n' "$DEFAULTS" | while read -r marker path; do
+    [ -z "$marker" ] || [ -f "$marker" ] || printf '%s %s\n' "$marker" "$path"
+done)
+[ -n "$pending" ] || exit 0
 
 log() { printf 'immich-apply-defaults: %s\n' "$*"; }
 q() { /usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -tA -v ON_ERROR_STOP=1 immich "$@"; }
@@ -24,6 +40,7 @@ table_ready() {
 
 # On a fresh install the table appears once Immich has run its migrations.
 if ! table_ready; then
+    [ "${1:-}" = --no-wait ] && exit 0
     if [ -d /run/systemd/system ] && systemctl is-active --quiet immich.service; then
         log "waiting for Immich to create its database schema"
         i=0
@@ -35,29 +52,45 @@ if ! table_ready; then
     fi
 fi
 
-changed=$(q -c "
+# SQL expression: $1 with the JSON path $2 set to false, creating missing parent objects
+# (jsonb_set alone does not). Paths are fixed above (no quoting needed).
+set_false() {
+    e=$1 prefix=
+    rest=$2
+    while [ "${rest#*,}" != "$rest" ]; do
+        prefix=${prefix:+$prefix,}${rest%%,*} rest=${rest#*,}
+        e="jsonb_set($e, '{$prefix}', COALESCE(($e) #> '{$prefix}', '{}'::jsonb))"
+    done
+    printf "jsonb_set(%s, '{%s}', 'false'::jsonb)" "$e" "$2"
+}
+
+# Save $1 = false unless the saved configuration already has a value there.
+save_false() {
+    q -c "
 WITH up AS (
   INSERT INTO system_metadata (key, value)
-  VALUES ('system-config', '{\"machineLearning\": {\"ocr\": {\"enabled\": false}}}')
+  VALUES ('system-config', $(set_false "'{}'::jsonb" "$1"))
   ON CONFLICT (key) DO UPDATE
-    SET value = jsonb_set(
-          jsonb_set(system_metadata.value, '{machineLearning}',
-                    COALESCE(system_metadata.value -> 'machineLearning', '{}'::jsonb)),
-          '{machineLearning,ocr}',
-          COALESCE(system_metadata.value #> '{machineLearning,ocr}', '{}'::jsonb)
-            || '{\"enabled\": false}'::jsonb)
-    WHERE system_metadata.value #> '{machineLearning,ocr,enabled}' IS NULL
+    SET value = $(set_false system_metadata.value "$1")
+    WHERE system_metadata.value #> '{$1}' IS NULL
   RETURNING 1)
-SELECT count(*) FROM up;")
+SELECT count(*) FROM up;"
+}
 
-install -o root -g immich -m 0640 /dev/null "$MARKER"
-
-if [ "$changed" = 1 ]; then
-    log "OCR disabled by default"
-    # The server caches its configuration; restart it so the new default is loaded.
-    if [ -d /run/systemd/system ] && systemctl is-active --quiet immich.service; then
-        systemctl restart immich.service
+restart=0
+for entry in $(printf '%s\n' "$pending" | tr ' ' '|'); do
+    marker=${entry%%|*} path=${entry#*|}
+    name=$(printf '%s' "$path" | sed 's/,enabled$//; s/,/./g')
+    if [ "$(save_false "$path")" = 1 ]; then
+        log "$name disabled by default"
+        restart=1
+    else
+        log "$name already chosen by the administrator; left unchanged"
     fi
-else
-    log "OCR setting already chosen by the administrator; left unchanged"
+    install -o root -g immich -m 0640 /dev/null "$marker"
+done
+
+# The server caches its configuration; restart it so new defaults are loaded.
+if [ $restart = 1 ] && [ -d /run/systemd/system ] && systemctl is-active --quiet immich.service; then
+    systemctl restart immich.service
 fi

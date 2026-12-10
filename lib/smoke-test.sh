@@ -4,10 +4,12 @@
 # private mount namespace where the staging tree's opt/immich is bind-mounted at /opt/immich
 # (so absolute RUNPATHs resolve exactly as they will after installation).
 #
-#   smoke-test.sh <expected-libvips-version> <sample.heic> [<has-futo-backups: 1|0>]
+#   smoke-test.sh <expected-libvips-version> <sample.heic> [<has-futo-backups: 1|0>] [<sharp: 1|0>]
+# The image stack is tested through sharp (Immich 3.x) or through Immich's native module
+# (@immich/native-core, Immich 4.0 on), whichever the server uses.
 set -uo pipefail
 O=/opt/immich
-VIPS_EXPECTED=$1 HEIC=$2 HAS_FUTO=${3:-1}
+VIPS_EXPECTED=$1 HEIC=$2 HAS_FUTO=${3:-1} HAS_SHARP=${4:-1}
 FAIL=0
 ok()   { printf '  ok    %s\n' "$*"; }
 bad()  { printf '  FAIL  %s\n' "$*"; FAIL=1; }
@@ -32,8 +34,9 @@ else
 fi
 check "vips CLI"    "$O/runtime/vips/bin/vips" --version
 
-echo "--- image stack through sharp"
 cd "$O/app/server" || exit 1
+if [ "$HAS_SHARP" = 1 ]; then
+echo "--- image stack through sharp"
 check "sharp loads the bundled libvips $VIPS_EXPECTED" node -e "
 const s = require('sharp');
 if (s.versions.vips !== '$VIPS_EXPECTED') throw new Error('libvips ' + s.versions.vips);
@@ -55,6 +58,43 @@ const sharp = require('sharp');
   }
   console.log('avif jxl jpeg webp ok');
 })().catch(e => { console.error(e.message); process.exit(1); });"
+
+else
+echo "--- image stack through the native module (@immich/native-core)"
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+# Samples in AVIF, JPEG XL, WebP and JPEG, written by the bundled vips (libheif/aom, libjxl, ...).
+"$O/runtime/vips/bin/vips" gaussnoise "$t/n.png" 64 48 >/dev/null 2>&1
+for f in avif jxl webp jpg; do "$O/runtime/vips/bin/vips" copy "$t/n.png" "$t/n.$f" >/dev/null 2>&1; done
+check "native module loads the bundled libvips $VIPS_EXPECTED" node --input-type=module -e "
+const n = await import('@immich/native-core');
+const v = n.vipsVersion();
+if (v !== '${VIPS_EXPECTED%%-*}') throw new Error('libvips ' + v);  // libvips reports 8.19.0 for 8.19.0-rc3
+console.log('native-core', n.version(), 'libvips', v);"
+check "HEVC HEIC decodes (libheif + libde265)" node --input-type=module -e "
+const n = await import('@immich/native-core');
+const d = await n.imageDimensions('$HEIC');
+const b = await n.decodeImage('$HEIC', {profile: 'srgb', strict: false});
+if (!d.width || b.width !== d.width) throw new Error('HEIC ' + d.width + ' / ' + b.width);
+console.log(d.width + 'x' + d.height);"
+check "AVIF, JPEG XL, WebP and JPEG decode; thumbnails encode as JPEG, WebP, JPEG XL" node --input-type=module -e "
+const n = await import('@immich/native-core');
+for (const src of ['avif', 'jxl', 'webp', 'jpg']) {
+  const b = await n.decodeImage('$t/n.' + src, {profile: 'srgb', strict: true});
+  if (b.width !== 64 || b.height !== 48) throw new Error(src + ' ' + b.width + 'x' + b.height);
+  for (const format of ['jpeg', 'webp', 'jxl']) {
+    const out = '$t/thumb-' + src + '.' + format;
+    await b.save(out, {format, quality: 80, progressive: false, effort: 'low', decodingTier: 0},
+                 {steps: [], size: 32, fit: 'inside'});
+    const d = await n.imageDimensions(out);
+    if (d.width !== 32 || d.height !== 24) throw new Error(src + ' -> ' + format + ' ' + d.width + 'x' + d.height);
+  }
+  b.close();
+}
+console.log('avif jxl webp jpeg in; jpeg webp jxl out');"
+fi
+if ls "$O"/runtime/vips/lib/libuhdr.so* >/dev/null 2>&1; then
+  check "libvips has Ultra HDR (libultrahdr)" sh -c "'$O/runtime/vips/bin/vips' -l foreign | grep -q uhdrload && echo uhdrload uhdrsave"
+fi
 
 check "ImageMagick policy refuses MVG (hardened policy in effect)" bash -c "
 t=\$(mktemp -d); trap 'rm -rf \"\$t\"' EXIT

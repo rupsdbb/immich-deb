@@ -1,0 +1,13 @@
+.: github:extism/cli
+.: github:extism/js-pdk
+.: github:jellyfin/jellyfin-ffmpeg
+.: github:webassembly/binaryen
+.: java
+.: node
+.: npm:@openapitools/openapi-generator-cli
+.: npm:oazapfts
+.: opentofu
+.: pnpm
+.: restic
+.: rust
+.: terragrunt

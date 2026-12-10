@@ -123,6 +123,9 @@ EOF
         # Extensions updated by their own packages since the last configure (Immich is
         # still stopped here during an upgrade).
         /usr/libexec/immich/db-extensions
+        # Package defaults (machine learning off) into an existing database before Immich
+        # starts, so an upgraded server never runs without them; never fails.
+        /usr/libexec/immich/apply-defaults --no-wait || true
 
         # preinst masked it (see there). Lift that first: enabling a masked unit fails (on a
         # first installation it would then stay disabled for good), and a start attempt
@@ -153,7 +156,8 @@ EOF
         # Left behind by the prerm of early package versions (no longer used).
         rm -f /run/immich-service-was-active
 
-        # One-time package defaults (OCR off); never fails the installation.
+        # One-time package defaults (machine learning and OCR off) on a fresh installation,
+        # once Immich has created its schema; never fails the installation.
         /usr/libexec/immich/apply-defaults || true
 
         # An enabled HTTPS site is written again from this version's template (a site that

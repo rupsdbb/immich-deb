@@ -38,6 +38,9 @@ t "nginx settings file created by postinst" sudo test -f $NG
 t "site not enabled after installation" bash -c "! test -e /etc/nginx/sites-enabled/immich"
 t "renewal timer installed but not enabled" bash -c "systemctl cat immich-tls-renew.timer && ! systemctl is-enabled immich-tls-renew.timer"
 t "manual pages installed" bash -c "man -w 8 immich-nginx && man -w 8 immich-admin"
+t "machine learning and OCR saved as off (changeable, not set by the unit)" bash -c "
+    [ \"\$(sudo env PGCLUSTER=17/main runuser -u postgres -- psql -XtA immich -c \"SELECT concat_ws('|', value #>> '{machineLearning,enabled}', value #>> '{machineLearning,ocr,enabled}') FROM system_metadata WHERE key = 'system-config'\")\" = 'false|false' ] &&
+    ! systemctl show -p Environment immich.service | grep -q MACHINE_LEARNING"
 
 section "2. Settings check"
 CS=/usr/libexec/immich/check-settings
@@ -45,12 +48,17 @@ t "known settings list shipped" bash -c "[ \$(grep -cE '^(IMMICH|DB|REDIS)_' /us
 t "the generated immich.env is fully known" sudo $CS
 sudo cp -p $ENV "$T/immich.env.orig"
 printf '%s\n' "IMMICH_NOT_A_SETTING=1" "DB_PASWORD=typo" "TZ=Asia/Kolkata" "IMMICH_MACHINE_LEARNING_ENABLED=false" \
-    "DB_PASSWORD_FILE_UNUSED_TEST=" | sudo tee -a $ENV >/dev/null
+    "DB_PASSWORD_FILE_UNUSED_TEST=" "IMMICH_CONFIG_FFMPEG_CRF=28" | sudo tee -a $ENV >/dev/null
 sudo $CS > "$T/cs.log" 2>&1; rc=$?
 t "unknown settings found: exit 1" [ "$rc" = 1 ]
 t "names the unknown Immich settings" bash -c "grep -qx '  IMMICH_NOT_A_SETTING' '$T/cs.log' && grep -qx '  DB_PASWORD' '$T/cs.log' && grep -qx '  DB_PASSWORD_FILE_UNUSED_TEST' '$T/cs.log'"
 t "leaves other variables and settings read outside the schema alone" bash -c "! grep -qE '^  (TZ|IMMICH_MACHINE_LEARNING_ENABLED)$' '$T/cs.log'"
 t "never prints values" bash -c "! grep -q 'typo' '$T/cs.log'"
+if [ -f /usr/share/immich/renamed-settings ]; then
+    t "IMMICH_CONFIG_* names are left to Immich" bash -c "! grep -q 'IMMICH_CONFIG_FFMPEG_CRF' '$T/cs.log'"
+    t "deprecated names are shown with their new name" \
+        grep -qx '  IMMICH_MACHINE_LEARNING_ENABLED -> IMMICH_CONFIG_MACHINE_LEARNING_ENABLED' "$T/cs.log"
+fi
 sudo apt-get install -y --reinstall "$DEB" > "$T/reinstall.log" 2>&1; rc=$?
 t "an upgrade with unknown settings still succeeds" [ "$rc" = 0 ]
 t "... and warns about them" grep -q 'IMMICH_NOT_A_SETTING' "$T/reinstall.log"

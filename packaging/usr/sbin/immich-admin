@@ -23,7 +23,6 @@ fi
 export NODE_ENV=production
 export IMMICH_BUILD_DATA=/opt/immich/build
 export PATH=/opt/immich/runtime/node/bin:/opt/immich/runtime/ffmpeg/bin:/opt/immich/runtime/restic/bin:/usr/bin:/bin:/opt/immich/app/server/bin
-export IMMICH_MACHINE_LEARNING_ENABLED=false
 export IMMICH_MEDIA_LOCATION=/var/lib/immich/media
 
 # immich.env, read as systemd reads an EnvironmentFile (KEY=value lines, optional quotes,
