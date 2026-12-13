@@ -30,8 +30,9 @@
 #                     unattended builds do not fill the disk); a bare -- passes none
 #
 # Exit status: 0 nothing new, or the new release was built; 1 the build or the release
-# lookup failed; 3 the build stopped because upstream recipes changed (review the diff, then
-# build-immich-deb.sh <version> --accept-upstream); 4 a newer release exists (--check only).
+# lookup failed; 3 the build stopped for review: a release not yet reviewed, or changed
+# upstream recipes (read the release notes and the diff, then build-immich-deb.sh <version>
+# --accept-upstream and commit upstream-reviewed/); 4 a newer release exists (--check only).
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)
@@ -90,17 +91,25 @@ print(d.get("tag_name", ""), d.get("published_at", ""))')
 LATEST=${TAG#v}
 [[ $LATEST =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { say "unexpected release tag '$TAG'"; exit 1; }
 
-LAST_VERSION=""; [ -f "$WS/state/last.env" ] && LAST_VERSION=$(sed -n 's/^LAST_VERSION=//p' "$WS/state/last.env")
+# The last build of this machine's architecture (state/<arch>/last.env); a workspace still in
+# the older layout (state/last.env, LAST_VERSION) is read too, until its next build moves it.
+ARCH=$(dpkg --print-architecture)
+LAST_UPSTREAM=""
+if [ -f "$WS/state/$ARCH/last.env" ]; then
+  LAST_UPSTREAM=$(sed -n 's/^LAST_UPSTREAM=//p' "$WS/state/$ARCH/last.env")
+elif [ -f "$WS/state/last.env" ]; then
+  LAST_UPSTREAM=$(sed -n 's/^LAST_VERSION=//p' "$WS/state/last.env")
+fi
 TRIED=""; TRIED_RESULT=""
 if [ -f "$STATE" ]; then
   TRIED=$(sed -n 's/^TRIED=//p' "$STATE"); TRIED_RESULT=$(sed -n 's/^TRIED_RESULT=//p' "$STATE")
 fi
 
-if [ -n "$LAST_VERSION" ] && ! dpkg --compare-versions "$LATEST" gt "$LAST_VERSION"; then
-  echo "Immich $LATEST is the latest release; the workspace has built ${LAST_VERSION}: nothing to do"
+if [ -n "$LAST_UPSTREAM" ] && ! dpkg --compare-versions "$LATEST" gt "$LAST_UPSTREAM"; then
+  echo "Immich $LATEST is the latest release; the workspace has built ${LAST_UPSTREAM}: nothing to do"
   exit 0
 fi
-say "new Immich release: $LATEST (published $PUBLISHED; last built: ${LAST_VERSION:-none})"
+say "new Immich release: $LATEST (published $PUBLISHED; last built: ${LAST_UPSTREAM:-none})"
 say "  https://github.com/immich-app/immich/releases/tag/$TAG"
 
 if [ "$CHECK" = 1 ]; then exit 4; fi
@@ -139,11 +148,13 @@ elif grep -q "^another build is running in " "$LOG"; then
   # Another build took the workspace after the check above: this release was not tried.
   echo "another build started in $WS in the meantime; trying again next time (log: $LOG)"
   exit 0
-elif grep -q "upstream build recipes changed since they were last reviewed" "$LOG"; then
+elif [ "$rc" = 3 ]; then
   result=needs-review
-  say "stopped: upstream build recipes changed since they were last reviewed."
-  say "Review $WS/logs/upstream-drift.diff, update the kit if needed, then run:"
+  say "stopped for review (a new release, or changed upstream build recipes):"
+  while IFS= read -r line; do say "  $line"; done < <(sed -n '/^STOPPED FOR REVIEW/,$p' "$LOG" | head -n 20)
+  say "After reviewing (the release notes; $WS/logs/upstream-drift.diff if the recipes changed), run:"
   say "  $KIT/build-immich-deb.sh $LATEST --accept-upstream"
+  say "and commit upstream-reviewed/."
   status=3
 else
   result=failed

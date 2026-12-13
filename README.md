@@ -110,9 +110,12 @@ src/        immich-<v> checkouts, base-images-<rev>, image-stack sources
 build/      app-<v>, ffmpeg-<v>, restic-<digest>, imagestack-<rev> (+ sharp bindings),
             geodata-<rev>, docs-...
 stage/      staging tree (assembled for each build, deleted once the package is built)
-out/        immich_<v>-<rev>_<arch>.deb (+ .sha256, .buildinfo, .lintian); a package is
-            built and checked in out/.incoming/ and moved here only after every check
-state/      changelog and last build (version, revision, input fingerprint)
+out/        immich_<v>-<rev>_<arch>.deb (+ .sha256, .buildinfo, .lintian, .provenance.json);
+            a package is built and checked in out/.incoming/ and moved here only after
+            every check
+state/      per architecture (state/<arch>/): changelog, component list and last build
+            (version, revision, input fingerprint); a workspace in the older layout
+            (state/last.env) is moved on its next build
 xdg/, tmp/  private HOME, config, caches and temporary files of the build
 logs/
 ```
@@ -130,7 +133,15 @@ script and the `lib/` files it uses, and the package settings in `config.env`: `
 the publishing, comparison, drift, smoke-test and workspace-pruning helpers, and comment lines
 of the build script (its help text) do not count. Builds are
 reproducible: every timestamp is the changelog date, so rebuilding identical inputs gives a
-byte-identical package, which the publish script accepts as already published.
+byte-identical package, which the publish script accepts as already published. A new
+changelog entry is dated now, or from `SOURCE_DATE_EPOCH` if it is set (CI sets the kit
+commit's date), so that builds of the same kit commit in different workspaces give the
+same package; an entry is never dated before the one it follows.
+
+Each package gets `<deb>.provenance.json` next to it: the package's checksum and date, the
+upstream release, tag, commit and base-images commit it was built from, the bundled
+component versions and image digests, the geodata checksums, and the kit commit (marked
+`-dirty` for uncommitted changes) with a checksum of the build inputs.
 
 The cached application build and image stack also record the recipe that built them (the
 application-build commands in the build script, comment lines aside, and
@@ -218,13 +229,17 @@ On each client:
 ```sh
 sudo install -d /etc/apt/keyrings
 curl -fsSL http://<repository-host>/immich/immich-archive-keyring.gpg | sudo tee /etc/apt/keyrings/immich-archive-keyring.gpg >/dev/null
+echo "<checksum>  /etc/apt/keyrings/immich-archive-keyring.gpg" | sha256sum -c || sudo rm /etc/apt/keyrings/immich-archive-keyring.gpg
 curl -fsSL http://<repository-host>/immich/immich.sources | sudo tee /etc/apt/sources.list.d/immich.sources >/dev/null
 sudo apt update && sudo apt install immich
 ```
 
-The client trusts the repository because the key it fetched matches the signatures; fetch
-it over a network you trust (or copy it out of band), since plain HTTP does not
-authenticate the key itself.
+The client trusts the repository because the key it fetched matches the signatures, and
+plain HTTP does not authenticate the key itself. So `--init` prints these commands with the
+key's SHA-256 checksum filled in: copy them from the publisher's terminal (not from a web
+page served by the repository host), and the `sha256sum -c` line removes a key that was
+swapped on the way. The checksum changes when the key's expiry is extended; run `--init`
+again for the current one.
 
 ## Both architectures (amd64 and arm64)
 
@@ -289,7 +304,8 @@ fill the disk; options after `--` replace that default, and a bare `--` passes n
 are in the workspace the build uses.
 
 Each release is tried once. A build that fails, or stops because upstream recipes changed
-(exit 3: review the diff, then `build-immich-deb.sh <version> --accept-upstream`), is not
+or is a release not yet reviewed (exit 3: read the release notes and any diff, then
+`build-immich-deb.sh <version> --accept-upstream`), is not
 repeated every day; `--retry` tries it again, and building it yourself or a newer release
 supersedes it. A run that finds another build going on in the workspace leaves it and
 tries next time. `--min-age HOURS` waits until a release has been out that long, so that a
@@ -347,8 +363,9 @@ password goes to sudo only. Builds run as the systemd user unit `immich-deb-buil
 and log to `logs/ui-build-<version>-<date>.log`, so they continue when the page is closed,
 but stop when your last session ends unless "Keep running when logged out" (`loginctl
 enable-linger`) is on; the page offers to turn that on. Before a build starts, a preflight
-(`--check`) runs; if upstream recipes changed, the page shows the diff and accepts it
-(`--accept-upstream`) only after a warning that this is a review of the kit. The repository
+(`--check`) runs; for a release not yet reviewed, the page links its release notes (and shows
+the recipe diff, if any), and if upstream recipes changed, it shows the diff; either is
+accepted (`--accept-upstream`) only after a warning that this is a review of the kit. The repository
 folder defaults to `/srv/apt/immich` and can be changed on the page (stored in the browser).
 `lib/ui-status.sh` collects what the page shows, as JSON. The page follows Cockpit's look
 (PatternFly's colours, Cockpit's Red Hat fonts, its light/dark setting) with a small style
@@ -464,16 +481,17 @@ packaging rebuilds count as versions too (3.4.2-5 and 3.4.2-6 are two).
 | Stage | What it guards against |
 |---|---|
 | **Preflight** (every build; `--check` runs only this) | Resolves every pin, confirms the checkout matches the tag, checks assumed paths and that the tool downloads (Node.js, pnpm, extism, extism-js, binaryen, FFmpeg) answer; the first run on a machine also installs the build dependencies. The database extensions `postgresql-setup` creates are read from the release's own schema declaration (`server/src/schema/index.ts`), so a release that adds one needs no kit change. |
-| **Upstream drift guard** (`lib/drift.py`, `upstream-reviewed/`) | This kit re-implements upstream recipes, so it compares them with a reviewed snapshot: base-images' `server/Dockerfile`, `sources/*.sh`, the library patches, `server/policy.xml` (installed as the ImageMagick policy) and component list; Immich's `server/Dockerfile`, mise tool names and install/build tasks, `package.json` build scripts and `workspace:` dependencies. Versions and digests are normalised out (they are read automatically). Any other change stops the build with a diff: update the kit, then re-run with `--accept-upstream` to record the review. |
+| **Release review** (`upstream-reviewed/releases`) | Lists each Immich release that was reviewed for the kit, with the commit its tag named at the time. A release not on the list stops the build (exit 3) with a link to its release notes and the recipe diff, if any; `--accept-upstream` records it once read. A listed release whose tag now names another commit (re-pointed upstream) is refused. |
+| **Upstream drift guard** (`lib/drift.py`, `upstream-reviewed/`) | This kit re-implements upstream recipes, so it compares them with a reviewed snapshot: base-images' `server/Dockerfile`, `sources/*.sh`, the library patches, `server/policy.xml` (installed as the ImageMagick policy) and component list; Immich's `server/Dockerfile`, mise tool names and install/build tasks, `package.json` build scripts and `workspace:` dependencies. Versions and digests are normalised out (they are read automatically). Any other change stops the build with a diff (exit 3): update the kit, then re-run with `--accept-upstream` to record the review. The comparison is made for the newest reviewed release; older reviewed releases (such as the starting point of an upgrade test) build without it. |
 | **Isolation** | The build re-executes itself under `env -i` in its own process group (an interrupt stops every child). `HOME`, XDG directories, `TMPDIR` and the pnpm store live in the workspace, so user configuration cannot leak in and nothing is written outside it. `/tmp` is not used (it is a small tmpfs on Debian 13). |
 | **Network** | Connect and stall timeouts for every download; downloads, git and `pnpm install` are retried. Every completed component has a `.done` marker, so a re-run resumes; unpacked tools and FFmpeg record the URL and checksum they came from and are unpacked again if a pin changes them under the same version. |
 | **Smoke test** (`lib/smoke-test.sh`) | The staged tree is mounted at `/opt/immich` in a private namespace and checked: every ELF object resolves its libraries; node, ffmpeg, ffprobe, vips and (when bundled) restic run; sharp uses the bundled libvips with HEIF, JPEG XL and ImageMagick; a real HEVC HEIC decodes; AVIF/JXL/JPEG/WebP round-trip; ImageMagick refuses an MVG file (Immich's hardened `policy.xml` is in effect); exiftool runs; `build/build-lock.json` names the ImageMagick version (Immich's About dialog reads the image library versions from it, as the package has no `magick` command); the server's module graph imports; the CLI runs; web UI, geodata and core plugin are present. |
-| **Lintian** | Any error or warning fails the build (changelog lines over 80 characters are caught right after the changelog is written, before the slow Lintian run). `state/` is only updated after every check passes. |
+| **Lintian** | Runs with info and pedantic tags (`-I --pedantic`), which are summarised in the log; any error or warning fails the build (changelog lines over 80 characters are caught right after the changelog is written, before the slow Lintian run). `state/` is only updated after every check passes. |
 | **Upgrades (in the package)** | Immich migrates its schema in one transaction at start. Before every upgrade to a different Immich release (also when installing over a removed, not purged, older version) the package dumps the database to `<media>/backups/pre-upgrade/` (`/var/lib/immich/media` by default) (under `IMMICH_MEDIA_LOCATION` if the media directory was moved; newest 5 kept; revision-only upgrades and reinstalls take none) and refuses to install an older Immich release; reinstalling after `apt purge` (which keeps the database) is checked the same way, against the release Immich recorded in the database. No dump is written into a missing or empty media directory (a disk that is not mounted): the upgrade stops instead, and the media directory itself is only ever created on the first installation. If PostgreSQL is down at that moment (upgraded in the same apt run), the dump is deferred to the package's configuration, still before Immich starts; from the unpacking of the new version until it is configured, Immich is runtime-masked, so a PostgreSQL start in between cannot run the new release early. `Depends` pins VectorChord/pgvector to the ranges Immich accepts (each semver operator translated for Debian revisions; anything else, such as `^`, stops the build); when an extension package changes, a dpkg trigger dumps the database (rotated separately, so extension dumps never push out the release-upgrade dump a rollback needs) and updates the extension as the postgres superuser (stopping and masking Immich while it restarts PostgreSQL, and starting Immich again even if the update fails). `immich.service` requires PostgreSQL and Valkey and is wanted by both, so it stops and starts with them. If an upgrade or removal is refused or fails, the installed version starts Immich again, unless its own deferred dump is still pending. A persistently failing service stops after 10 attempts in 10 minutes instead of restarting forever (`systemctl reset-failed immich && systemctl start immich` once the cause is fixed). `postgresql-17` is a direct dependency. Rollback: `/usr/libexec/immich/restore-dump <dump>` takes a safety dump of the current database (if that fails, nothing changes and Immich is put back as it was), then drops and recreates the database from a dump (a plain `pg_restore --clean` would leave the newer release's tables behind and break the next upgrade) and leaves Immich masked, so a PostgreSQL restart cannot start the newer release on the restored database; then install the older version and unmask; steps in `README.Debian`. |
 | **Licence checks** | Stops if the Immich licence field, the restic/restic-proxy licences (when FUTO Backups is present), or Jellyfin's fdk-aac pin change, if a release depends on a `@futo-org` package without shipping the restic images (or ships only one of them), or if a template placeholder cannot be filled. `native_core/NOTICES` is copied into the package when the release has it. |
-| **Publishing** (`publish-immich-deb.sh`) | Publishes only packages that passed the build's checks: the build writes `<deb>.sha256` after the smoke test and Lintian, and a `.deb` without it (a failed build's leftover in `out/.incoming/`, or one copied alone) is refused unless `--unchecked` is given; one whose checksum does not match is always refused. Mirrored packages (VectorChord) are exempt, as they are verified against the mirror's pinned key. Every `.deb` must read back completely and have an indexed architecture; a pool file is never silently replaced (`--replace`). New indexes are built and signed in a work directory and verified against apt's keyring before anything in the repository changes, nothing changes if a check fails; files are then put in place with the signed `Release` last, so an interrupted publish leaves clients seeing the previous state. It also refuses a repository in which no VectorChord satisfies the newest `immich`'s dependency. |
+| **Publishing** (`publish-immich-deb.sh`) | Publishes only packages that passed the build's checks: the build writes `<deb>.sha256` after the smoke test and Lintian, and a `.deb` without it (a failed build's leftover in `out/.incoming/`, or one copied alone) is refused unless `--unchecked` is given; one whose checksum does not match is always refused. Mirrored packages (VectorChord) are exempt, as they are verified against the mirror's pinned key. Every `.deb` must read back completely and have an indexed architecture; a pool file is never silently replaced (`--replace`). New indexes are built and signed in a work directory and verified against apt's keyring before anything in the repository changes, nothing changes if a check fails; files are then put in place with the signed `Release` last, so an interrupted publish leaves clients seeing the previous state. It also refuses a repository in which the newest version of a package depends on or recommends a package of this repository in no version it has: version ranges on the same package must be met by one version together, and of alternatives (`a | b`) one is enough. Packages from elsewhere (Debian's) cannot be judged and count as available. `--init` refreshes the key in apt's keyring when the same key changed (an extended expiry). `tests/publish-test.sh` also interrupts publishing at each step (`IMMICH_DEB_PUBLISH_STOP_AFTER`, a test hook) and checks that clients still see a consistent repository. |
 | **Automatic builds** (`watch-immich-releases.sh`) | Never publishes. Builds a new release once (a failure or a drift stop is not repeated daily), leaves a workspace that another build is using alone, refuses build options that need a person (`--revision`, `--accept-upstream`, `--clean`, `--check`) and `--workspace` after `--`, and keeps unattended builds from filling the disk (`--prune 2`). `tests/watch-test.sh` checks these rules offline. |
-| **Continuous integration** (`.github/workflows/ci.yml`) | On every push to `main`, every pull request and weekly, for amd64 and arm64 on GitHub's native runners, in Debian 13 containers: shell syntax and shellcheck of every script; `watch-test.sh` and `publish-test.sh`; the full build of the release named in the workflow (`IMMICH_VERSION`, raised together with an `--accept-upstream` commit), so a changed upstream recipe or a broken download shows up there first; a `--clean` rebuild that must give the same package byte for byte; then the package published to a signed repository with `--init` and installed by apt on a Debian 13 container with systemd, where Immich must answer and `nginx-test.sh` runs. The packages themselves are never uploaded (see [Licensing](#licensing)): only logs, checksums and the Lintian report. |
+| **Continuous integration** (`.github/workflows/ci.yml`) | On every push to `main`, every pull request and weekly, for amd64 and arm64 on GitHub's native runners, in Debian 13 containers: shell syntax and shellcheck of every script; `watch-test.sh` and `publish-test.sh`; the builds of the release named in the workflow (`IMMICH_VERSION`, which must be the newest in `upstream-reviewed/releases`) and of the reviewed release before it, dated from the kit commit (`SOURCE_DATE_EPOCH`), so a changed upstream recipe or a broken download shows up there first; the same builds in a second workspace (sharing only the compiled components), which must give the same package byte for byte; then the package published to a signed repository with `--init` and installed by apt on a Debian 13 container with systemd, where Immich must answer and `nginx-test.sh` runs, and `upgrade-test.sh` upgrades the previous release to this one. The packages themselves are never uploaded (see [Licensing](#licensing)): only logs, checksums and the Lintian report. |
 
 `lib/debdiff.py old.deb new.deb` compares two packages (files, contents, modes, control
 fields) by streaming them, without unpacking to disk.
@@ -489,7 +507,7 @@ tests/watch-test.sh       self-test of the watcher (simulated release, stand-in 
 tests/publish-test.sh     publishes a dummy package to a throw-away repository and reads it
                           with apt over HTTP (by-hash indexes; needs sudo)
 tests/debian13-systemd.Dockerfile  Debian 13 container with systemd, for install tests (CI)
-.github/workflows/ci.yml  CI: lint, tests, build, rebuild, install (amd64 and arm64)
+.github/workflows/ci.yml  CI: lint, tests, build, rebuild, install, upgrade (amd64 and arm64)
 cockpit/                  web interface: a Cockpit page, styled like Cockpit (PatternFly)
 lib/ui-status.sh          state of kit, workspace, repository and machine as JSON, for the page
 config.env.example        settings template (copy to config.env, which git ignores)
@@ -504,9 +522,13 @@ lib/prune.sh              workspace bookkeeping for --prune
 lib/js-license-inventory.mjs  per-package JavaScript licence list
 packaging/                DEBIAN scripts, systemd units, helpers, immich-admin, immich-nginx
                           (with its site template and settings), man pages, doc templates
-tests/nginx-test.sh       HTTPS site, setup-tls, renewal and the settings check on an
-                          installed package (test machine only)
+tests/nginx-test.sh       HTTPS site, setup-tls, renewal, the settings check, remove and
+                          install again, purge, on an installed package (test machine only)
+tests/upgrade-test.sh     upgrade from the previous release through a signed repository:
+                          version, login, settings, drop-in and pre-upgrade dump (test machine only)
+lib/provenance.py         writes <deb>.provenance.json
 upstream-reviewed/        reviewed upstream recipes (AGPL-3.0, see its NOTICE)
+upstream-reviewed/releases  reviewed Immich releases and the commit of each tag
 ```
 
 ## Licensing

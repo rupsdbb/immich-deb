@@ -8,7 +8,7 @@
 #
 # Options (defaults in config.env / below):
 #   --repo DIR        repository root            (default /srv/apt/immich)
-#   --dist NAME       distribution               (default trixie)
+#   --dist NAME       distribution               (default: DIST in config.env, else this machine's release)
 #   --component NAME  component                  (default main)
 #   --arches LIST     architectures to index     (default "amd64 arm64")
 #   --key FPR         signing key fingerprint    (default $REPO_KEY in config.env)
@@ -55,7 +55,7 @@ done
 # shellcheck source=config.env.example
 . "$KIT/config.env"
 
-REPO=/srv/apt/immich; DIST=${DIST:-trixie}; COMPONENT=main; ARCHES="amd64 arm64"
+REPO=/srv/apt/immich; DIST=${DIST:-}; [ -n "$DIST" ] || DIST=$(. /etc/os-release && echo "${VERSION_CODENAME:-}"); COMPONENT=main; ARCHES="amd64 arm64"
 KEY_ID=${REPO_KEY:-}; APT_KEYRING=${APT_KEYRING:-/etc/apt/keyrings/immich-archive-keyring.gpg}
 REPLACE=0; UNCHECKED=0; DEBS=(); MIRRORED=(); MIRROR_STATE=(); INIT=0; MIRROR=0; URL=""; KEY_NAME="Immich Debian Repository"; PRUNE_POOL=0
 while [ $# -gt 0 ]; do
@@ -80,7 +80,14 @@ while [ $# -gt 0 ]; do
 done
 die() { echo "ERROR: $*" >&2; exit 1; }
 # Install a file into the repository atomically (a client never reads a half-written file).
-put() { sudo install -o root -g root -m 0644 "$1" "$2.new" && sudo mv -f "$2.new" "$2"; }
+put() { sudo install -o root -g root -m 0644 "$1" "$2.new" && stage partial-file && sudo mv -f "$2.new" "$2"; }
+# Test hook (tests/publish-test.sh): IMMICH_DEB_PUBLISH_STOP_AFTER=<stage> makes the publish
+# stop there, as a crash or power loss would, to check that clients still see a complete
+# repository and that the next publish finishes the job.
+stage() {
+  [ "${IMMICH_DEB_PUBLISH_STOP_AFTER:-}" = "$1" ] || return 0
+  echo "STOPPED after stage '$1' (IMMICH_DEB_PUBLISH_STOP_AFTER)" >&2; exit 99
+}
 [[ $PRUNE_POOL =~ ^[0-9]+$ ]] && { [ "$PRUNE_POOL" = 0 ] || [ "$PRUNE_POOL" -ge 2 ]; } \
   || die "--prune-pool takes a number of at least 2 (the previous version must stay for rollbacks)"
 REPO=$(realpath -m "$REPO")
@@ -164,7 +171,17 @@ if [ "$INIT" = 1 ]; then
     gpg --batch --show-keys --with-colons "$APT_KEYRING" 2>/dev/null | grep -q "^fpr:.*:$KEY_ID:" \
       || die "$APT_KEYRING already exists and does not contain $KEY_ID; it may be another repository's key.
   Choose a different file with --keyring, or remove it yourself if it is stale."
-    echo "apt keyring: $APT_KEYRING already trusts $KEY_ID"
+    if cmp -s "$WORK/keyring.gpg" "$APT_KEYRING"; then
+      echo "apt keyring: $APT_KEYRING already trusts $KEY_ID"
+    elif [ "$(gpg --batch --show-keys --with-colons "$APT_KEYRING" 2>/dev/null | grep -c '^pub:')" = 1 ]; then
+      # Same key, changed since it was installed (an extended expiry, new subkey or user ID):
+      # apt judges expiry by this copy, so it must be the current one.
+      sudo install -m 0644 "$WORK/keyring.gpg" "$APT_KEYRING.new" && sudo mv -f "$APT_KEYRING.new" "$APT_KEYRING"
+      echo "apt keyring: refreshed $APT_KEYRING (the key $KEY_ID changed, e.g. a new expiry date);"
+      echo "  give clients the new copy too (README: \"Signing key\")"
+    else
+      echo "WARNING: $APT_KEYRING holds $KEY_ID among other keys and differs from the current key; not changed" >&2
+    fi
   else
     sudo install -D -m 0644 "$WORK/keyring.gpg" "$APT_KEYRING"
     echo "apt keyring: installed $APT_KEYRING"
@@ -304,9 +321,9 @@ for arch in $ARCHES; do
   gzip -9nc "$D/$COMPONENT/binary-$arch/Packages" > "$D/$COMPONENT/binary-$arch/Packages.gz"
   printf '%-6s %s\n' "$arch" "$(awk '/^Package:/{p=$2} /^Version:/{print p"="$2}' "$D/$COMPONENT/binary-$arch/Packages" | paste -sd' ')"
 done
-# Every dependency of the newest immich that this repository itself provides (VectorChord)
-# must still have a version here that satisfies it: mirroring a newer VectorChord outside
-# Immich's range, or --prune-pool, must not leave clients unable to install immich.
+# The newest version of every package must find each package of this repository it depends
+# on or recommends in a version that satisfies it: immich's VectorChord range (mirrored) must
+# still be met after mirroring a newer VectorChord, or after --prune-pool.
 for arch in $ARCHES; do
   python3 -I - "$D/$COMPONENT/binary-$arch/Packages" "$arch" <<'PYEOF' || die "refusing to publish (see above)"
 import functools, re, subprocess, sys
@@ -318,29 +335,48 @@ for block in text.split("\n\n"):
         pkgs.setdefault(f["Package"], []).append(f)
 def dpkg(a, op, b):
     return subprocess.run(["dpkg", "--compare-versions", a, op, b]).returncode == 0
-if "immich" not in pkgs:
-    sys.exit(0)
-newest = max(pkgs["immich"], key=functools.cmp_to_key(
-    lambda x, y: 0 if x["Version"] == y["Version"] else (-1 if dpkg(x["Version"], "lt", y["Version"]) else 1)))
+def newest(lst):
+    return max(lst, key=functools.cmp_to_key(
+        lambda x, y: 0 if x["Version"] == y["Version"] else (-1 if dpkg(x["Version"], "lt", y["Version"]) else 1)))
 OPS = {">=": "ge", "<=": "le", ">>": "gt", "<<": "lt", "=": "eq"}
-need = {}
-for clause in newest.get("Depends", "").split(","):
-    if "|" in clause:
-        continue
-    m = re.fullmatch(r"\s*([a-z0-9.+-]+)(?::\S+)?\s*(?:\((\S+)\s+(\S+)\))?\s*", clause)
-    if m and m.group(1) in pkgs and m.group(1) != "immich":
-        need.setdefault(m.group(1), []).append((m.group(2), m.group(3)))
 bad = False
-for name, cons in sorted(need.items()):
-    ok = [p["Version"] for p in pkgs[name]
-          if all(op is None or dpkg(p["Version"], OPS[op], v) for op, v in cons)]
-    if not ok:
-        bad = True
-        want = ", ".join(f"{op} {v}" for op, v in cons if op)
-        have = ", ".join(sorted(p["Version"] for p in pkgs[name]))
-        print(f"ERROR: {sys.argv[2]}: immich {newest['Version']} needs {name} ({want}), "
-              f"but this repository would only have {have}. Keep a matching version "
-              f"(MIRROR_PACKAGES pattern, or a larger --prune-pool).", file=sys.stderr)
+for name, versions in sorted(pkgs.items()):
+    top = newest(versions)
+    for field in ("Depends", "Recommends"):
+        # Plain clauses on the same package ("foo (>= 1), foo (<< 2)") must be met by one
+        # version together, so they are collected per package and checked at the end.
+        plain = {}
+        for clause in top.get(field, "").split(","):
+            # "a | b": either alternative is enough. An alternative from outside this
+            # repository (e.g. Debian's) cannot be judged here, so it counts as available.
+            alts = []
+            for alt in clause.split("|"):
+                m = re.fullmatch(r"\s*([a-z0-9.+-]+)(?::\S+)?\s*(?:\((\S+)\s+(\S+)\))?\s*", alt)
+                if not m or m.group(1) == name:
+                    alts = None; break
+                alts.append(m.groups())
+            if not alts or any(dep not in pkgs for dep, _, _ in alts):
+                continue
+            if len(alts) == 1:
+                plain.setdefault(alts[0][0], []).append(alts[0][1:])
+                continue
+            if any(any(op is None or dpkg(p["Version"], OPS[op], v) for p in pkgs[dep]) for dep, op, v in alts):
+                continue
+            bad = True
+            want = " | ".join(f"{dep}" + (f" ({op} {v})" if op else "") for dep, op, v in alts)
+            have = "; ".join(f"{dep} " + ", ".join(sorted(p["Version"] for p in pkgs[dep])) for dep, _, _ in alts)
+            print(f"ERROR: {sys.argv[2]}: {name} {top['Version']} {field.lower()} {want}, "
+                  f"but this repository would only have {have}. Publish a matching package "
+                  f"too (MIRROR_PACKAGES pattern, or a larger --prune-pool).", file=sys.stderr)
+        for dep, cons in sorted(plain.items()):
+            if any(all(op is None or dpkg(p["Version"], OPS[op], v) for op, v in cons) for p in pkgs[dep]):
+                continue
+            bad = True
+            want = ", ".join(f"{dep}" + (f" ({op} {v})" if op else "") for op, v in cons)
+            have = ", ".join(sorted(p["Version"] for p in pkgs[dep]))
+            print(f"ERROR: {sys.argv[2]}: {name} {top['Version']} {field.lower()} {want}, "
+                  f"but no version of {dep} this repository would have ({have}) satisfies all of it. "
+                  f"Keep a matching version (MIRROR_PACKAGES pattern, or a larger --prune-pool).", file=sys.stderr)
 sys.exit(1 if bad else 0)
 PYEOF
 done
@@ -370,6 +406,7 @@ for entry in "${ADD[@]}"; do
   put "$deb" "$REPO/$pooldir/$name"
   cmp -s "$deb" "$REPO/$pooldir/$name" || die "copy of $name into the pool failed"
 done
+stage pool
 # Indexes first, each also under by-hash/SHA256/<sum> and by-hash/SHA512/<sum> (Acquire-By-Hash;
 # Release lists both and apt asks for the strongest, SHA512): a client that already
 # fetched the old InRelease keeps finding the old indexes by hash, one that fetches the new
@@ -383,11 +420,13 @@ for arch in $ARCHES; do
       put "$D/$COMPONENT/binary-$arch/$f" "$dst/by-hash/$h/$sum"
     done
   done
+  stage by-hash
   for f in Packages Packages.gz; do put "$D/$COMPONENT/binary-$arch/$f" "$dst/$f"; done
 done
+stage indexes
 # The signed Release files last: from this moment clients see the new state.
 # InRelease (what apt reads first) goes last of the three.
-for f in Release Release.gpg InRelease; do put "$D/$f" "$REPO/dists/$DIST/$f"; done
+for f in Release Release.gpg InRelease; do put "$D/$f" "$REPO/dists/$DIST/$f"; stage "$f"; done
 
 # Client files from --init: only now, so a failed run leaves the old ones in place.
 if [ "$INIT" = 1 ]; then
@@ -402,6 +441,7 @@ done
 
 # Pruned packages go only now that no published index refers to them.
 for f in "${REMOVE[@]}"; do sudo rm -f "$REPO/$f"; done
+stage "done"
 
 # Keep the by-hash files of the newest few index generations (old clients may still need them).
 for arch in $ARCHES; do for h in SHA256 SHA512; do
@@ -430,6 +470,7 @@ EOM
 On each client:
   sudo install -d /etc/apt/keyrings
   curl -fsSL $URL/$KEYFILE | sudo tee $APT_KEYRING >/dev/null
+  echo "$(sha256sum < "$REPO/$KEYFILE" | cut -d' ' -f1)  $APT_KEYRING" | sha256sum -c || sudo rm $APT_KEYRING
   curl -fsSL $URL/immich.sources | sudo tee /etc/apt/sources.list.d/immich.sources >/dev/null
   sudo apt update && sudo apt install immich
 EOM

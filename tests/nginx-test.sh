@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Test of the installed immich package's HTTPS site (immich-nginx), certificate issuing and
-# renewal, and the settings check, ending with a purge and a reinstall.
-# TEST MACHINE ONLY: it installs nginx, reinstalls and purges the immich package (purge keeps
+# renewal, and the settings check; then a remove and install again (settings kept, the service
+# enabled again), ending with a purge and a reinstall.
+# TEST MACHINE ONLY: it installs nginx, removes, reinstalls and purges the immich package (purge keeps
 # the database, the media directory and immich.env, so the reinstall at the end brings the
 # same Immich back), and changes /etc/immich/nginx.env and the nginx configuration.
 #
@@ -74,7 +75,7 @@ c=(curl -fsS -k -m 5 --resolve immich.test:8443:127.0.0.1)
 t "HTTPS through nginx reaches Immich" bash -c "${c[*]} https://immich.test:8443$PING | grep -q pong"
 t "the web interface is served" bash -c "${c[*]} https://immich.test:8443/ | grep -qi '<html'"
 t "HSTS header sent" bash -c "curl -sS -k -D - -o /dev/null --resolve immich.test:8443:127.0.0.1 https://immich.test:8443$PING | grep -qi '^strict-transport-security: max-age=31536000'"
-t "HTTP redirects to HTTPS" bash -c "curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --resolve immich.test:8080:127.0.0.1 http://immich.test:8080/x | grep -qx '301 https://immich.test/x'"
+t "HTTP redirects to HTTPS, keeping the HTTPS port" bash -c "curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --resolve immich.test:8080:127.0.0.1 http://immich.test:8080/x | grep -qx '301 https://immich.test:8443/x'"
 t "websocket upgrade reaches Immich (101)" bash -c "curl -sS -k -m 5 -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --resolve immich.test:8443:127.0.0.1 'https://immich.test:8443/api/socket.io/?EIO=4&transport=websocket' | grep -qx 101"
 head -c 20M /dev/zero > "$T/big"
 t "a 20 MB upload is not refused by nginx (Immich answers 401, not 413)" bash -c "[ \"\$(curl -sS -k -m 60 -o /dev/null -w '%{http_code}' -F assetData=@$T/big --resolve immich.test:8443:127.0.0.1 https://immich.test:8443/api/assets)\" = 401 ]"
@@ -161,7 +162,20 @@ sudo sed -i 's/^RENEW_BEFORE=.*/RENEW_BEFORE=30/' $TLS/renew.env
 sudo apt-get install -y --reinstall "$DEB" >/dev/null 2>&1; up >/dev/null
 t "reinstall keeps the certificate, the site and the timer" bash -c "${cc[*]} https://immich.test:8443$PING && systemctl is-enabled immich-tls-renew.timer"
 
-section "5. Purge (then reinstall)"
+section "5. Remove, then install again"
+# apt remove (not purge) keeps the settings; installing again must bring the service back
+# enabled and running, with the site and its settings as they were.
+sudo apt-get remove -y immich > "$T/remove.log" 2>&1; rc=$?
+t "remove succeeds" [ "$rc" = 0 ]
+t "remove stops Immich" bash -c "! systemctl is-active --quiet immich"
+t "remove keeps immich.env and nginx.env" bash -c "sudo test -f $ENV && sudo test -f $NG"
+sudo apt-get install -y "$DEB" > "$T/reinstall-after-remove.log" 2>&1; rc=$?
+t "install again after the remove" [ "$rc" = 0 ]
+t "  the service is enabled, not masked" bash -c "[ \"\$(systemctl is-enabled immich 2>&1)\" = enabled ]"
+t "  and Immich runs and answers" bash -c "$(declare -f up); up && systemctl is-active --quiet immich"
+t "  the HTTPS site still works" bash -c "${cc[*]} https://immich.test:8443$PING"
+
+section "6. Purge (then reinstall)"
 sudo apt-get purge -y immich > "$T/purge.log" 2>&1
 t "purge removes the certificates setup-tls issued" bash -c "! sudo test -e $TLS"
 t "purge removes nginx.env" bash -c "! sudo test -e $NG"

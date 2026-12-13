@@ -84,7 +84,16 @@ def newest(versions):
     versions = [v for v in versions if v]
     return max(versions, key=functools.cmp_to_key(vcmp)) if versions else None
 
-last = kv(ws / "state" / "last.env")
+# The last build of this machine's architecture (state/<arch>/last.env); a workspace still in
+# the older layout (state/last.env, LAST_VERSION) is read too, until its next build moves it.
+last_env = ws / "state" / arch / "last.env"
+if last_env.is_file():
+    last = kv(last_env)
+else:
+    last_env = ws / "state" / "last.env"
+    last = kv(last_env)
+    if "LAST_VERSION" in last:
+        last["LAST_UPSTREAM"] = last["LAST_VERSION"]
 watch = kv(ws / "state" / "watch.env")
 
 logs = []
@@ -93,9 +102,8 @@ if (ws / "logs").is_dir():
         st = p.stat()
         logs.append({"file": str(p), "name": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
 # The build leaves the diff of its last drift stop behind; a later successful build (which
-# rewrites state/last.env) means it was dealt with.
+# rewrites last.env) means it was dealt with.
 drift = ws / "logs" / "upstream-drift.diff"
-last_env = ws / "state" / "last.env"
 drift_open = (drift.is_file() and drift.stat().st_size > 0
               and not (last_env.is_file() and last_env.stat().st_mtime > drift.stat().st_mtime))
 
@@ -141,7 +149,7 @@ print(json.dumps({
              "service": E["HOST_SERVICE"] or None, "linger": E["LINGER"] == "yes",
              "sudo_nopass": E["SUDO_NOPASS"] == "1"},
     "workspace": {"path": str(ws), "exists": ws.is_dir(), "free": int(E["WS_FREE"] or 0),
-                  "last_version": last.get("LAST_VERSION"), "last_revision": last.get("LAST_REVISION"),
+                  "last_version": last.get("LAST_UPSTREAM"), "last_revision": last.get("LAST_REVISION"),
                   "locked": E["WS_LOCKED"] == "1", "ui_build": E["UI_BUILD"] or None,
                   "out": out_pkgs, "incoming": packages(ws / "out" / ".incoming"),
                   "logs": logs, "drift": str(drift) if drift_open else None},
