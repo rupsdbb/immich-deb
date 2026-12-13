@@ -112,6 +112,24 @@ for st in partial-file pool by-hash indexes Release Release.gpg; do
   prev=$v; n=$((n + 1))
 done
 
+echo "--- one publish at a time"
+# The lock is a root-owned file in the repository root; while it is held, a second publish
+# is refused without touching the repository.
+before=$(sha256sum "$REPO/dists/trixie/InRelease")
+exec 9<"$REPO/.publish.lock"; flock -n 9   # this shell holds it, as a running publish would
+rc=0; publish "$(mkdeb 2.0)" > "$T/lock.log" 2>&1 || rc=$?
+exec 9<&-
+t "a second publish while one runs is refused" bash -c "[ $rc != 0 ] && grep -q 'another publish to' '$T/lock.log'"
+t "  and the repository is unchanged" test "$(sha256sum "$REPO/dists/trixie/InRelease")" = "$before"
+t "the lock is a root-owned regular file, not group/other-writable" \
+  bash -c "[ -f '$REPO/.publish.lock' ] && [ ! -L '$REPO/.publish.lock' ] && [ \"\$(stat -c '%U %a' '$REPO/.publish.lock')\" = 'root 644' ]"
+L2=$T/linked-repo; mkdir -p "$L2/pool" "$L2/dists"; ln -s /etc/hostname "$L2/.publish.lock"
+rc=0; "$T/kit/publish-immich-deb.sh" --repo "$L2" --keyring "$T/keyring.gpg" --unchecked "$(mkdeb 2.0)" > "$T/lock2.log" 2>&1 || rc=$?
+t "a link in place of the lock is refused" bash -c "[ $rc != 0 ] && grep -q 'is a symbolic link' '$T/lock2.log'"
+chmod 0777 "$L2"; rm "$L2/.publish.lock"
+rc=0; "$T/kit/publish-immich-deb.sh" --repo "$L2" --keyring "$T/keyring.gpg" --unchecked "$(mkdeb 2.0)" > "$T/lock3.log" 2>&1 || rc=$?
+t "a repository others can write to is refused" bash -c "[ $rc != 0 ] && grep -q 'only root can write to' '$T/lock3.log'"
+
 echo "--- names that would reach outside the repository"
 before=$(sha256sum "$REPO/dists/trixie/InRelease")
 for opt in "--dist ../../escape" "--component ../../escape" "--arches amd64 ../../escape"; do

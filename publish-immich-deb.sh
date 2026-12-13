@@ -103,9 +103,16 @@ for a in $ARCHES ${MIRROR_ARCHES:-}; do one_component "architecture" "$a"; done
   || die "--prune-pool takes a number of at least 2 (the previous version must stay for rollbacks)"
 REPO=$(realpath -m "$REPO")
 # One publish at a time per repository, from any copy of the kit or any user (two would
-# interleave their index and pool updates). /run/lock is shared and world-writable.
-LOCK=/run/lock/immich-publish-$(printf '%s' "$REPO" | sha256sum | cut -c1-16).lock
-[ -e "$LOCK" ] || (umask 0; : > "$LOCK") 2>/dev/null || true
+# interleave their index and pool updates). The lock lives in the repository root, which
+# only root can write to: not in a shared, world-writable directory such as /run/lock,
+# where another user could put a link in its place.
+[ "$INIT" = 1 ] || [ -d "$REPO" ] || die "$REPO does not look like a repository root (run with --init to create one)"
+[ -d "$REPO" ] || sudo install -d -m 0755 "$REPO"
+[ ! -L "$REPO" ] && [ "$(stat -c %u "$REPO")" = 0 ] && (( (8#$(stat -c %a "$REPO") & 8#022) == 0 )) \
+  || die "$REPO must be a directory owned by root that only root can write to"
+LOCK=$REPO/.publish.lock
+[ -f "$LOCK" ] || sudo install -o root -g root -m 0644 /dev/null "$LOCK"
+[ ! -L "$LOCK" ] || die "$LOCK is a symbolic link"
 exec 8<"$LOCK" || die "cannot open the publish lock $LOCK"
 flock -n 8 || die "another publish to $REPO is running"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
