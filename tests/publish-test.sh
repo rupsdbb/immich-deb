@@ -61,7 +61,18 @@ for h in SHA256 SHA512; do
 done
 
 echo "--- apt over HTTP"
-python3 -u -m http.server --bind 127.0.0.1 0 --directory "$T/www" > "$T/http.log" 2>&1 & HTTP=$!
+# A plain http.server, except that it never answers "304 Not Modified": it compares
+# modification times in whole seconds, so on a fast machine a publish and the next apt update
+# can fall in the same second, and apt would keep the index it already has.
+python3 -u -c '
+import functools, http.server, sys
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def send_head(self):
+        del self.headers["If-Modified-Since"]
+        return super().send_head()
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=sys.argv[1]))
+print(f"Serving HTTP on 127.0.0.1 port {srv.server_address[1]}", flush=True)
+srv.serve_forever()' "$T/www" > "$T/http.log" 2>&1 & HTTP=$!
 PORT=""
 for _ in $(seq 50); do
   PORT=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$T/http.log" | head -1); [ -n "$PORT" ] && break; sleep 0.1
