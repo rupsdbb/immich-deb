@@ -423,7 +423,9 @@ timer. Or bring your own certificate: `TLS_CERT`/`TLS_KEY` in `/etc/immich/nginx
 then `sudo immich-nginx enable`. The site proxies websockets, passes uploads of any size
 straight through, redirects HTTP to HTTPS and sends HSTS; `enable` refuses a missing,
 expired or mismatched certificate (and refuses without `openssl`, rather than skip those
-checks) and never overwrites a site file it did not write. `status` shows the days left and
+checks) and never overwrites a site file it did not write, nor an `immich` link in
+`sites-enabled` that points elsewhere (it restores the previous link if nginx rejects the
+site). `status` shows the days left and
 the pair in use.
 
 Better: keep your root CA key off the server. Make an intermediate CA for it (signed by your
@@ -448,7 +450,7 @@ Before `setup-tls`, check `/etc/immich/nginx.env` (written once, never changed b
 
 | Setting | Default | Change it when |
 |---|---|---|
-| `SERVER_NAME` | empty | always, or pass `--name` to `setup-tls`, which writes it |
+| `SERVER_NAME` | empty | always, or pass `--name` to `setup-tls`, which sets it to that one name (the certificate covers only it) |
 | `LISTEN_HTTPS`, `LISTEN_HTTP` | `443`, `80` (every address) | the machine has more than one network (a router above all): use the LAN address, e.g. `192.168.1.2:443`; empty `LISTEN_HTTP` means no redirect |
 | `TLS_CERT`, `TLS_KEY` | `/etc/immich/tls/…` | you bring your own certificate (then `enable` instead of `setup-tls`) |
 | `HSTS_MAX_AGE`, `MAX_BODY` | one year, `50000M` | rarely |

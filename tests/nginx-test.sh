@@ -39,6 +39,7 @@ t "Immich answers" up
 t "nginx settings file created by postinst" sudo test -f $NG
 t "site not enabled after installation" bash -c "! test -e /etc/nginx/sites-enabled/immich"
 t "renewal timer installed but not enabled" bash -c "systemctl cat immich-tls-renew.timer && ! systemctl is-enabled immich-tls-renew.timer"
+t "  and not started by the installation" bash -c "! systemctl is-active --quiet immich-tls-renew.timer"
 t "manual pages installed" bash -c "man -w 8 immich-nginx && man -w 8 immich-admin"
 
 section "2. Settings check"
@@ -96,6 +97,19 @@ sudo immich-nginx enable >/dev/null 2>&1
 sudo mv /etc/nginx/sites-available/immich "$T/ours"; echo "# someone else's" | sudo tee /etc/nginx/sites-available/immich >/dev/null
 t "enable refuses to overwrite a foreign site file" bash -c "! sudo immich-nginx enable && sudo grep -qx \"# someone else's\" /etc/nginx/sites-available/immich"
 sudo mv -f "$T/ours" /etc/nginx/sites-available/immich
+# sites-enabled/immich pointing elsewhere is the administrator's: never replaced or removed
+echo "# another site" | sudo tee /etc/nginx/sites-available/immich-other-test >/dev/null
+sudo ln -sfn ../sites-available/immich-other-test /etc/nginx/sites-enabled/immich
+t "enable refuses a sites-enabled/immich link to another site, link unchanged" bash -c "! sudo immich-nginx enable && [ \"\$(readlink /etc/nginx/sites-enabled/immich)\" = ../sites-available/immich-other-test ]"
+t "disable leaves that link alone too" bash -c "! sudo immich-nginx disable && [ \"\$(readlink /etc/nginx/sites-enabled/immich)\" = ../sites-available/immich-other-test ]"
+t "status says it is not managed" bash -c "sudo immich-nginx status | grep -q '^not managed: /etc/nginx/sites-enabled/immich points to'"
+sudo rm -f /etc/nginx/sites-available/immich-other-test
+# an absolute link to the site is ours, and comes back exactly as it was if nginx rejects the site
+sudo ln -sfn /etc/nginx/sites-available/immich /etc/nginx/sites-enabled/immich
+echo 'this is not nginx syntax;' | sudo tee /etc/nginx/conf.d/zz-immich-broken.conf >/dev/null
+t "enable when nginx -t fails restores the previous link (absolute target)" bash -c "! sudo immich-nginx enable && [ \"\$(readlink /etc/nginx/sites-enabled/immich)\" = /etc/nginx/sites-available/immich ]"
+sudo rm -f /etc/nginx/conf.d/zz-immich-broken.conf
+t "enable accepts the absolute link" sudo immich-nginx enable
 sudo immich-nginx disable >/dev/null 2>&1
 sudo rm -rf $TLS   # test certificate (purge leaves files it did not create)
 sudo sed -i 's/^SERVER_NAME=.*/SERVER_NAME=/' $NG
@@ -141,8 +155,11 @@ st --name 127.0.0.1 --ca $CA/rootCA.pem --ca-key $CA/rootCA-key.pem; rc=$?
 t "setup-tls for an IPv4 address" [ "$rc" = 0 ]
 sleep 2   # (nginx's reload is asynchronous: the old workers answer for a moment)
 t "an IP-address certificate is trusted for that address" bash -c "curl -fsS -m 5 --cacert '$T/ca.pem' https://127.0.0.1:8443$PING | grep -q pong"
+# two names in SERVER_NAME, the first one requested: the certificate covers only that one
+sudo sed -i 's/^SERVER_NAME=.*/SERVER_NAME=immich.test other.test/' $NG
 st --name immich.test --ca $CA/rootCA.pem --ca-key $CA/rootCA-key.pem --timer; rc=$?
-t "setup-tls --timer (back to immich.test)" [ "$rc" = 0 ]
+t "setup-tls --timer (back to immich.test, SERVER_NAME had a second name)" [ "$rc" = 0 ]
+t "  SERVER_NAME is now only the issued name, and says so" bash -c "sudo grep -qx 'SERVER_NAME=immich.test' $NG && grep -q \"SERVER_NAME was 'immich.test other.test'\" '$T/st.log'"
 t "renewal timer enabled and active with --timer" bash -c "systemctl is-enabled immich-tls-renew.timer && systemctl is-active immich-tls-renew.timer"
 t "status says renewal is automatic, from the CA" bash -c "sudo immich-nginx status | grep -q 'renewal: automatic (immich-tls-renew.timer), from $CA/rootCA.pem'"
 s1=$(serial)
@@ -266,6 +283,7 @@ t "install again after the remove" [ "$rc" = 0 ]
 t "  the service is enabled, not masked" bash -c "[ \"\$(systemctl is-enabled immich 2>&1)\" = enabled ]"
 t "  and Immich runs and answers" bash -c "$(declare -f up); up && systemctl is-active --quiet immich"
 t "  the HTTPS site still works" bash -c "${cc[*]} https://immich.test:8443$PING"
+t "  the renewal timer is enabled and running again" bash -c "systemctl is-enabled --quiet immich-tls-renew.timer && systemctl is-active --quiet immich-tls-renew.timer"
 
 section "6. Purge (then reinstall)"
 sudo apt-get purge -y immich > "$T/purge.log" 2>&1

@@ -38,8 +38,10 @@ Run every command as root.
 .B setup-tls
 Issue a certificate for
 .I NAME
-(a host name, or an IPv4 address; default: SERVER_NAME in nginx.env) signed by a CA your
-devices already trust, such as mkcert's
+(a host name, or an IPv4 address; default: the first name in SERVER_NAME in nginx.env,
+which is then set to
+.I NAME
+alone, as the certificate covers only that name) signed by a CA your devices already trust, such as mkcert's
 .I rootCA.pem
 and
 .I rootCA-key.pem
@@ -77,6 +79,8 @@ a certificate of your own (TLS_CERT and TLS_KEY). Refuses, leaving nginx as it w
 the settings are invalid, openssl is not installed (it checks the certificate), the
 certificate is missing, expired, not valid for SERVER_NAME or does not match its key, the site file exists but was not written by
 .BR immich-nginx ,
+.I /etc/nginx/sites-enabled/immich
+is a link to something else,
 or
 .B nginx \-t
 rejects the result.

@@ -46,7 +46,12 @@ case "$1" in
         rm -f /etc/immich/nginx.env
         if [ -f /etc/nginx/sites-available/immich ] &&
             head -n 1 /etc/nginx/sites-available/immich | grep -qF '# Written by immich-nginx (immich package)'; then
-            if [ -L /etc/nginx/sites-enabled/immich ]; then
+            # (only a link to this site file: one pointing elsewhere is the administrator's)
+            case $(readlink /etc/nginx/sites-enabled/immich 2>/dev/null) in
+                ../sites-available/immich | /etc/nginx/sites-available/immich) ours_link=1 ;;
+                *) ours_link=0 ;;
+            esac
+            if [ "$ours_link" = 1 ]; then
                 rm -f /etc/nginx/sites-enabled/immich
                 if nginx -t >/dev/null 2>&1; then
                     invoke-rc.d nginx reload || true

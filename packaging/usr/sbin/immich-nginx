@@ -59,6 +59,15 @@ is_ipv4() {  # dotted quad, no leading zeros
     [[ $1 =~ ^$o\.$o\.$o\.$o$ ]]
 }
 ours() { [ -f "$SITE" ] && head -n 1 "$SITE" | grep -qF "$MARK"; }
+# our_link: sites-enabled/immich is a symlink to this site file (written relative or absolute);
+# a link to anything else is the administrator's and is never replaced or removed
+our_link() {
+    [ -L "$LINK" ] || return 1
+    case $(readlink "$LINK") in
+        "../sites-available/$NAME" | "$SITE") return 0 ;;
+    esac
+    [ "$(readlink -m "$LINK")" = "$(readlink -m "$SITE")" ]
+}
 nginx_reload() {
     if systemctl is-active --quiet nginx 2>/dev/null; then systemctl reload nginx
     else say "nginx is not running: the site takes effect when it starts"; fi
@@ -154,16 +163,17 @@ enable() {
         die "$SITE exists but was not written by immich-nginx; move it away first (it is left as it is)"
     fi
     [ ! -e "$LINK" ] || [ -L "$LINK" ] || die "$LINK is not a symlink; move it away first"
-    local tmp backup='' had_link=0
+    [ ! -L "$LINK" ] || our_link || die "$LINK points to $(readlink "$LINK"), not to $SITE; move it away first (it is left as it is)"
+    local tmp backup='' had_link=0 old_target=
     tmp=$(mktemp "$SITE.XXXXXX")
     render > "$tmp"; chmod 0644 "$tmp"
     if [ -f "$SITE" ]; then backup=$(mktemp "$SITE.old.XXXXXX"); cp -p "$SITE" "$backup"; fi
-    [ -L "$LINK" ] && had_link=1
+    if [ -L "$LINK" ]; then had_link=1; old_target=$(readlink "$LINK"); fi
     mv -f "$tmp" "$SITE"
     ln -sfn "../sites-available/$NAME" "$LINK"
     if ! out=$(nginx -t 2>&1); then
         if [ -n "$backup" ]; then mv -f "$backup" "$SITE"; else rm -f "$SITE"; fi
-        [ "$had_link" = 1 ] || rm -f "$LINK"
+        if [ "$had_link" = 1 ]; then ln -sfn "$old_target" "$LINK"; else rm -f "$LINK"; fi
         die "nginx rejected the site; the previous state is restored:
 $out"
     fi
@@ -175,6 +185,7 @@ $out"
 disable() {
     need_root
     if [ -L "$LINK" ]; then
+        our_link || die "$LINK points to $(readlink "$LINK"), not to $SITE; leaving it alone"
         ours || die "$SITE was not written by immich-nginx; leaving $LINK alone"
         rm -f "$LINK"
         if nginx -t >/dev/null 2>&1; then nginx_reload; fi
@@ -337,8 +348,13 @@ setup_tls() {
     issue "$name" "$ca" "$cakey" "$chain" "$root"
     local old_settings; old_settings=$(cat "$SETTINGS")
     set_kv "$SETTINGS" TLS_CERT "$DEF_CERT"; set_kv "$SETTINGS" TLS_KEY "$DEF_KEY"
+    # The certificate is for NAME alone, and enable checks it against every name in
+    # SERVER_NAME: so NAME becomes the only one.
     local cur_name; cur_name=$(get "$SETTINGS" SERVER_NAME)
-    [ "${cur_name%% *}" = "$name" ] || set_kv "$SETTINGS" SERVER_NAME "$name"
+    if [ "$cur_name" != "$name" ]; then
+        set_kv "$SETTINGS" SERVER_NAME "$name"
+        [[ $cur_name != *" "* ]] || say "SERVER_NAME was '$cur_name'; now '$name' (the certificate covers only that name)"
+    fi
     if ! IMMICH_NGINX_QUIET=$QUIET "$0" enable; then
         restore_prev; printf '%s\n' "$old_settings" > "$SETTINGS"
         die "the site could not be enabled with the new certificate; previous certificate and settings restored"
@@ -397,7 +413,8 @@ renew() {
 
 status() {
     need_root
-    if [ -L "$LINK" ] && ours; then echo "enabled: $LINK -> $SITE"
+    if [ -L "$LINK" ] && ! our_link; then echo "not managed: $LINK points to $(readlink "$LINK"), not to $SITE"
+    elif [ -L "$LINK" ] && ours; then echo "enabled: $LINK -> $SITE"
     elif [ -e "$SITE" ] && ! ours; then echo "not managed: $SITE was not written by immich-nginx"
     else echo "not enabled"; fi
     load
@@ -430,7 +447,7 @@ case ${1:-} in
     renew) shift; renew "$@" ;;
     refresh)  # postinst: re-render an enabled site after an upgrade; never fails the upgrade
         QUIET=1
-        if [ -L "$LINK" ] && ours; then
+        if our_link && ours; then
             IMMICH_NGINX_QUIET=1 "$0" enable || echo "immich-nginx: the nginx site was not updated (see above); run immich-nginx enable" >&2
         fi ;;
     -h|--help) usage ;;

@@ -161,6 +161,11 @@ EOF
             # covers reinstalling after `apt remove`, and is a no-op when it is
             # already running or the administrator has disabled it.
             deb-systemd-invoke start immich.service >/dev/null || true
+            # The certificate renewal timer, if setup-tls --timer enabled it (deb-systemd-invoke
+            # starts only an enabled unit): prerm stops it on remove, and its enable link
+            # survives a remove, so a reinstall would otherwise leave it enabled but stopped
+            # until the next boot.
+            deb-systemd-invoke start immich-tls-renew.timer >/dev/null || true
         fi
 
         # Left behind by the prerm of early package versions (no longer used).
@@ -195,6 +200,11 @@ EOF
             systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
             systemctl reset-failed immich.service >/dev/null 2>&1 || true
             deb-systemd-invoke start immich.service >/dev/null || true
+        fi
+        # (prerm also stopped the renewal timer for a removal; it does not depend on the
+        # database, so it starts again in any case, if enabled)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke start immich-tls-renew.timer >/dev/null || true
         fi
         ;;
 
