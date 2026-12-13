@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Test of the installed immich package's HTTPS site (immich-nginx), certificate issuing and
-# renewal, and the settings check; then a remove and install again (settings kept, the service
+# renewal (the pair switched in one step, renewals that fail and must keep the pair in use, the
+# move from the older flat layout, intermediate CAs), and the settings check; then a remove and install again (settings kept, the service
 # enabled again), ending with a purge and a reinstall.
 # TEST MACHINE ONLY: it installs nginx, removes, reinstalls and purges the immich package (purge keeps
 # the database, the media directory and immich.env, so the reinstall at the end brings the
@@ -72,7 +73,8 @@ sudo openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=immich.test -a
 sudo immich-nginx enable > "$T/enable.log" 2>&1; rc=$?
 t "enable with a matching certificate" [ "$rc" = 0 ]
 c=(curl -fsS -k -m 5 --resolve immich.test:8443:127.0.0.1)
-t "HTTPS through nginx reaches Immich" bash -c "${c[*]} https://immich.test:8443$PING | grep -q pong"
+# (a short retry: nginx's reload is asynchronous, the old workers answer for a moment)
+t "HTTPS through nginx reaches Immich" bash -c "for _ in 1 2 3 4 5; do ${c[*]} https://immich.test:8443$PING | grep -q pong && exit 0; sleep 1; done; exit 1"
 t "the web interface is served" bash -c "${c[*]} https://immich.test:8443/ | grep -qi '<html'"
 t "HSTS header sent" bash -c "curl -sS -k -D - -o /dev/null --resolve immich.test:8443:127.0.0.1 https://immich.test:8443$PING | grep -qi '^strict-transport-security: max-age=31536000'"
 t "HTTP redirects to HTTPS, keeping the HTTPS port" bash -c "curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --resolve immich.test:8080:127.0.0.1 http://immich.test:8080/x | grep -qx '301 https://immich.test:8443/x'"
@@ -127,7 +129,7 @@ t "setup-tls wrote SERVER_NAME" sudo grep -qx 'SERVER_NAME=immich.test' $NG
 t "setup-tls mentions the external domain setting" grep -q 'External domain to https://immich.test' "$T/st.log"
 t "a client trusting only the CA connects (no -k)" bash -c "${cc[*]} https://immich.test:8443$PING | grep -q pong"
 t "certificate: issued by the CA, for immich.test, server auth" bash -c "sudo openssl verify -CAfile $CA/rootCA.pem $TLS/fullchain.pem && sudo openssl x509 -in $TLS/fullchain.pem -noout -checkhost immich.test | grep -q 'does match' && sudo openssl x509 -in $TLS/fullchain.pem -noout -ext extendedKeyUsage | grep -q 'Server Authentication'"
-t "key and renewal settings root-only" bash -c "[ \"\$(sudo stat -c %a $TLS/privkey.pem $TLS/renew.env | sort -u)\" = 600 ]"
+t "key and renewal settings root-only" bash -c "[ \"\$(sudo stat -L -c %a $TLS/privkey.pem $TLS/renew.env | sort -u)\" = 600 ]"
 t "the immich user cannot read the key" bash -c "! sudo -u immich cat $TLS/privkey.pem"
 t "the CA key was not copied" bash -c "! sudo grep -rl 'PRIVATE KEY' $TLS | grep -v privkey.pem"
 t "renewal timer stays off by default" bash -c "! systemctl is-enabled immich-tls-renew.timer"
@@ -159,6 +161,96 @@ t "status warns about the unreadable CA key" bash -c "sudo immich-nginx status |
 t "after the failed renewal the old certificate still serves" bash -c "[ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$s2' ] && ${cc[*]} https://immich.test:8443$PING"
 sudo mv $CA/moved-key.pem $CA/rootCA-key.pem; sudo systemctl reset-failed immich-tls-renew.service 2>/dev/null
 sudo sed -i 's/^RENEW_BEFORE=.*/RENEW_BEFORE=30/' $TLS/renew.env
+
+section "4b. Certificate pair switched in one step; failures keep the pair in use"
+cur() { sudo readlink $TLS/current; }
+nver() { sudo find $TLS/versions -mindepth 1 -maxdepth 1 -type d | wc -l; }
+served() { for _ in 1 2 3 4 5; do "${cc[@]}" "https://immich.test:8443$PING" 2>/dev/null | grep -q pong && return 0; sleep 1; done; return 1; }
+t "fullchain.pem and privkey.pem are links into current/" bash -c "[ \"\$(sudo readlink $TLS/fullchain.pem)\" = current/fullchain.pem ] && [ \"\$(sudo readlink $TLS/privkey.pem)\" = current/privkey.pem ]"
+t "current points to one pair in versions/" bash -c "sudo readlink $TLS/current | grep -q '^versions/' && sudo test -f $TLS/current/privkey.pem"
+t "only the pair in use is kept" [ "$(nver)" = 1 ]
+t "pair directory 0750 and key 0600" bash -c "[ \"\$(sudo find $TLS/versions -mindepth 1 \( -type d -o -name privkey.pem \) -printf '%m\n' | sort -u | tr '\n' ' ')\" = '600 750 ' ]"
+s3=$(serial) c3=$(cur)
+sudo sed -i "s|^CA_KEY=.*|CA_KEY=$CA/other-key.pem|" $TLS/renew.env
+t "renew with the wrong CA key fails" bash -c "! sudo immich-nginx renew --force"
+t "  ...and the pair in use is unchanged and served" bash -c "[ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$s3' ] && [ \"\$(sudo readlink $TLS/current)\" = '$c3' ]"
+t "  ...still served" served
+sudo sed -i "s|^CA_KEY=.*|CA_KEY=$CA/rootCA-key.pem|" $TLS/renew.env
+echo 'this is not nginx syntax;' | sudo tee /etc/nginx/conf.d/zz-immich-broken.conf >/dev/null
+t "renew when nginx -t fails is refused" bash -c "! sudo immich-nginx renew --force"
+t "  ...the previous pair is switched back, the new one removed" bash -c "[ \"\$(sudo readlink $TLS/current)\" = '$c3' ] && [ \"\$(sudo find $TLS/versions -mindepth 1 -maxdepth 1 -type d | wc -l)\" = 1 ] && [ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$s3' ]"
+sudo rm -f /etc/nginx/conf.d/zz-immich-broken.conf
+t "  ...and still served once nginx is fixed" bash -c "sudo nginx -t"
+t "  ...served" served
+t "renew refuses an unknown option" bash -c "! sudo immich-nginx renew --forse 2>&1 | grep -q renewed && sudo immich-nginx renew --forse 2>&1 | grep -q 'unknown option'"
+t "renew refuses extra arguments" bash -c "! sudo immich-nginx renew --force extra 2>&1 | grep -q renewed && [ \"\$(sudo readlink $TLS/current)\" = '$c3' ]"
+# without openssl, enable must refuse rather than skip the certificate checks
+sudo mv /usr/bin/openssl /usr/bin/openssl.immich-test
+sudo cp -p /etc/nginx/sites-available/immich "$T/site.before"
+sudo immich-nginx enable > "$T/noossl.log" 2>&1; rc=$?
+sudo mv /usr/bin/openssl.immich-test /usr/bin/openssl
+t "enable without openssl refuses clearly" bash -c "[ $rc != 0 ] && grep -q 'openssl is needed' '$T/noossl.log'"
+t "  ...and leaves the site unchanged" sudo cmp -s "$T/site.before" /etc/nginx/sites-available/immich
+sudo flock $TLS/.lock sleep 6 & lp=$!; sleep 1
+t "a second renewal while one runs is refused (lock)" bash -c "sudo immich-nginx renew --force 2>&1 | grep -q 'another setup-tls or renew is running' && [ \"\$(sudo readlink $TLS/current)\" = '$c3' ]"
+wait $lp
+sudo install -d -m 0750 $TLS/versions/.new.crashed; sudo ln -sfn versions/nowhere $TLS/current.tmp
+t "renew after an interrupted run succeeds" sudo immich-nginx renew --force
+t "  ...leftovers cleaned, one pair" bash -c "! sudo test -e $TLS/versions/.new.crashed && ! sudo test -L $TLS/current.tmp && [ \"\$(sudo find $TLS/versions -mindepth 1 -maxdepth 1 -type d | wc -l)\" = 1 ]"
+t "  ...served" served
+# plain files, as older package versions wrote them
+sudo cp -L $TLS/fullchain.pem "$T/flat-cert"; sudo cp -L $TLS/privkey.pem "$T/flat-key"
+sudo rm -f $TLS/fullchain.pem $TLS/privkey.pem $TLS/current; sudo rm -rf /etc/immich/tls/versions
+sudo install -m 0644 "$T/flat-cert" $TLS/fullchain.pem; sudo install -m 0600 "$T/flat-key" $TLS/privkey.pem; sudo rm -f "$T/flat-key"
+t "the older flat layout still serves" bash -c "sudo immich-nginx enable"
+t "  ...served" served
+s4=$(serial)
+t "renew moves the flat files into the new layout" bash -c "sudo immich-nginx renew --force && [ \"\$(sudo readlink $TLS/fullchain.pem)\" = current/fullchain.pem ] && [ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" != '$s4' ] && [ \"\$(sudo find $TLS/versions -mindepth 1 -maxdepth 1 -type d | wc -l)\" = 1 ]"
+t "  ...and the renewed pair is served" served
+
+section "4c. Intermediate CA (root key offline)"
+ica() {  # ica NAME ISSUER [PATHLEN]: an intermediate CA signed by ISSUER
+    printf '%s\n' "basicConstraints=critical,CA:TRUE${3:+,pathlen:$3}" "keyUsage=critical,keyCertSign,cRLSign" > "$T/ica.cnf"
+    sudo openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout $CA/$1-key.pem -out "$T/$1.csr" >/dev/null 2>&1
+    sudo openssl x509 -req -in "$T/$1.csr" -CA $CA/$2.pem -CAkey $CA/$2-key.pem -set_serial 0x$RANDOM$RANDOM \
+        -days 3000 -sha256 -extfile "$T/ica.cnf" -out $CA/$1.pem >/dev/null 2>&1
+}
+ica immich-int rootCA 0
+sudo mv $CA/rootCA-key.pem $CA/offline-root-key.pem
+s5=$(serial)
+t "an intermediate without --root is refused, pair unchanged" bash -c "! sudo immich-nginx setup-tls --name immich.test --ca $CA/immich-int.pem --ca-key $CA/immich-int-key.pem 2>&1 | grep -q issued && [ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$s5' ]"
+t "--root that is not the intermediate's root is refused" bash -c "! sudo immich-nginx setup-tls --name immich.test --ca $CA/immich-int.pem --ca-key $CA/immich-int-key.pem --root $CA/leaf.pem"
+st --ca $CA/immich-int.pem --ca-key $CA/immich-int-key.pem --root $CA/rootCA.pem; rc=$?
+t "setup-tls from an intermediate, root key offline" [ "$rc" = 0 ]
+t "renew.env records the root" sudo grep -qx "ROOT=$CA/rootCA.pem" $TLS/renew.env
+t "served chain: certificate + intermediate" bash -c "[ \"\$(sudo grep -c 'BEGIN CERTIFICATE' $TLS/current/fullchain.pem)\" = 2 ]"
+t "a client trusting only the root connects" served
+t "renewal from the intermediate (root key still offline)" sudo immich-nginx renew --force
+t "  ...served" served
+sudo mv $CA/offline-root-key.pem $CA/rootCA-key.pem
+ica immich-int1 rootCA 1; ica immich-int2 immich-int1 0
+t "a CA not issued by --chain is refused" bash -c "! sudo immich-nginx setup-tls --name immich.test --ca $CA/immich-int2.pem --ca-key $CA/immich-int2-key.pem --root $CA/rootCA.pem --chain $CA/immich-int.pem"
+st --ca $CA/immich-int2.pem --ca-key $CA/immich-int2-key.pem --root $CA/rootCA.pem --chain $CA/immich-int1.pem; rc=$?
+t "setup-tls from a second-level intermediate with --chain" bash -c "[ $rc = 0 ] && [ \"\$(sudo grep -c 'BEGIN CERTIFICATE' $TLS/current/fullchain.pem)\" = 3 ] && sudo grep -qx 'CHAIN=$CA/immich-int1.pem' $TLS/renew.env"
+t "  ...served" served
+t "status shows days left and the pair in use" bash -c "sudo immich-nginx status | grep -q 'days left' && sudo immich-nginx status | grep -q 'pair in use: $TLS/versions/'"
+# a root that may sign only server certificates (pathlen:0, as mkcert makes its root): an
+# intermediate under it is rejected by every device, so setup-tls must refuse it
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=immich-root-pathlen0 \
+    -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign,cRLSign \
+    -keyout $CA/root0-key.pem -out $CA/root0.pem >/dev/null 2>&1
+ica immich-int0 root0 0
+s6=$(serial) c6=$(cur)
+sudo immich-nginx setup-tls --name immich.test --ca $CA/immich-int0.pem --ca-key $CA/immich-int0-key.pem --root $CA/root0.pem > "$T/p0.log" 2>&1; rc=$?
+t "an intermediate under a pathlen:0 root is refused" bash -c "[ $rc != 0 ] && grep -q 'path length' '$T/p0.log'"
+t "  ...and the pair in use is unchanged" bash -c "[ \"\$(sudo openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$s6' ] && [ \"\$(sudo readlink $TLS/current)\" = '$c6' ]"
+t "  ...still served" served
+t "a root given as --ca with a different --root is refused" bash -c "! sudo immich-nginx setup-tls --name immich.test --ca $CA/rootCA.pem --ca-key $CA/rootCA-key.pem --root $CA/root0.pem"
+sudo sed -i '/^ROOT=/d' $TLS/renew.env
+t "renewal from an intermediate without ROOT in renew.env is refused" bash -c "sudo immich-nginx renew --force 2>&1 | grep -q 'names no ROOT' && [ \"\$(sudo readlink $TLS/current)\" = '$c6' ]"
+st --name immich.test --ca $CA/rootCA.pem --ca-key $CA/rootCA-key.pem; rc=$?
+t "back to the root CA" [ "$rc" = 0 ]
+
 sudo apt-get install -y --reinstall "$DEB" >/dev/null 2>&1; up >/dev/null
 t "reinstall keeps the certificate, the site and the timer" bash -c "${cc[*]} https://immich.test:8443$PING && systemctl is-enabled immich-tls-renew.timer"
 

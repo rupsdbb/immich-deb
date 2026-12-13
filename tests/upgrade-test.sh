@@ -10,7 +10,9 @@
 # same repository and upgrades with apt-get. Checks the version change, that Immich runs the
 # new release on the migrated database, that the account, the edit and the drop-in survive,
 # that a pre-upgrade dump was taken for a new Immich release, and that the old version stays
-# available in the repository for a rollback.
+# available in the repository for a rollback. An HTTPS site set up by the old package
+# (immich-nginx setup-tls from a throw-away CA) must keep its certificate files exactly as
+# they were and keep serving; the next renew may then move them into the current layout.
 #
 # TEST MACHINE ONLY (a container from tests/debian13-systemd.Dockerfile): it purges immich and
 # deletes its database, settings and media first. Run as root. Needs config.env (MAINTAINER,
@@ -75,6 +77,23 @@ printf '[Service]\nEnvironment=UPGRADE_TEST_DROPIN=kept\n' > $DROPIN
 systemctl daemon-reload; systemctl restart immich; up >/dev/null
 ML=$(pg -d immich -c "SELECT value #>> '{machineLearning,enabled}' FROM system_metadata WHERE key = 'system-config'")
 
+# The HTTPS site, as the old package sets it up.
+command -v nginx >/dev/null && command -v openssl >/dev/null || "${APTI[@]}" install nginx openssl >/dev/null 2>&1
+TLS=/etc/immich/tls NG=/etc/immich/nginx.env CA=$T/ca
+install -d -m 0700 "$CA"
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=immich-upgrade-test-ca \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+  -keyout "$CA/rootCA-key.pem" -out "$CA/rootCA.pem" >/dev/null 2>&1
+sed -i -e 's/^LISTEN_HTTPS=.*/LISTEN_HTTPS=127.0.0.1:8443/' -e 's/^LISTEN_HTTP=.*/LISTEN_HTTP=/' $NG
+served() { for _ in 1 2 3 4 5; do curl -fsS -m 5 --cacert "$CA/rootCA.pem" --resolve immich.test:8443:127.0.0.1 https://immich.test:8443/api/server/ping 2>/dev/null | grep -q pong && return 0; sleep 1; done; return 1; }
+serial() { openssl x509 -in $TLS/fullchain.pem -noout -serial; }
+# what the certificate files are: a plain file, or a link and where it points
+layout() { local f; for f in $TLS/fullchain.pem $TLS/privkey.pem $TLS/current; do if [ -L "$f" ]; then echo "$f -> $(readlink "$f")"; elif [ -e "$f" ]; then echo "$f file $(sha256sum < "$f" | cut -c1-16)"; fi; done; }
+t "$OLDV: setup-tls issues a certificate and enables the site" immich-nginx setup-tls --name immich.test --ca "$CA/rootCA.pem" --ca-key "$CA/rootCA-key.pem"
+t "  and it is served" served
+TLS_LAYOUT=$(layout); TLS_SERIAL=$(serial)
+FLAT=0; [ -L $TLS/fullchain.pem ] || FLAT=1
+
 echo "--- upgrade to $NEWV"
 t "publish $NEWV into the same repository" "$KIT/publish-immich-deb.sh" --repo "$R" --keyring "$KR" "$NEW"
 t "apt sees $NEWV as the candidate" bash -c "apt-get update -q >/dev/null 2>&1; apt-cache policy immich | grep -q 'Candidate: $NEWV'"
@@ -93,6 +112,13 @@ if [ "${OLDV%-*}" != "${NEWV%-*}" ]; then
 else
   t "a revision-only upgrade takes no dump" bash -c "! ls /var/lib/immich/media/backups/pre-upgrade/*.dump"
 fi
+t "the certificate files are exactly as the old package left them" bash -c "$(declare -f layout); TLS=$TLS; [ \"\$(layout)\" = '$TLS_LAYOUT' ]"
+t "  and the same certificate is served" bash -c "$(declare -f served); CA=$CA; served && [ \"\$(openssl x509 -in $TLS/fullchain.pem -noout -serial)\" = '$TLS_SERIAL' ]"
+t "immich-nginx renew --force with the new package" immich-nginx renew --force
+t "  moves the pair into versions/, linked through current" bash -c "[ \"\$(readlink $TLS/fullchain.pem)\" = current/fullchain.pem ] && [ \"\$(readlink $TLS/privkey.pem)\" = current/privkey.pem ] && readlink $TLS/current | grep -q '^versions/' && [ \"\$(find $TLS/versions -mindepth 1 -maxdepth 1 -type d | wc -l)\" = 1 ]"
+if [ "$FLAT" = 1 ]; then echo "  (the old package had written plain files: moved by this renew)"
+else echo "  (the old package already used the versions/ layout)"; fi
+t "  and the renewed certificate is served" bash -c "$(declare -f served); CA=$CA; served && [ \"\$(openssl x509 -in $TLS/fullchain.pem -noout -serial)\" != '$TLS_SERIAL' ]"
 t "$OLDV stays in the repository (rollback)" bash -c "apt-cache madison immich | grep -q ' $OLDV '"
 t "no leftover dpkg files in /etc/immich" bash -c "! find /etc/immich -name '*.dpkg-*' | grep -q ."
 

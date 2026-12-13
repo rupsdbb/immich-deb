@@ -8,6 +8,10 @@ immich-nginx \- manage the HTTPS site (nginx) and TLS certificate of Immich
 .I CA.pem
 .B \-\-ca-key
 .I CA-key.pem
+.RB [ \-\-root
+.I ROOT.pem
+.RB [ \-\-chain
+.IR CHAIN.pem ]]
 .RB [ \-\-name
 .IR NAME ]
 .RB [ \-\-timer ]
@@ -51,12 +55,27 @@ With
 the daily
 .B immich-tls-renew.timer
 renews the certificate automatically; otherwise renewal is manual.
+.IP
+.B \-\-ca
+may be an intermediate CA, so that the root key stays offline:
+.B \-\-root
+then names the root certificate your devices trust (required for an intermediate), and
+.B \-\-chain
+any certificates between the intermediate and the root. The served chain is the
+certificate, the intermediate and the
+.B \-\-chain
+certificates; it is checked up to the root the way devices check it (path length, name
+constraints) before anything changes. Both are recorded for renewals (ROOT= and CHAIN= in
+.IR renew.env ).
+mkcert's root is made with pathlen:0 and cannot have intermediates
+.RB ( setup-tls
+refuses: "path length constraint exceeded").
 .TP
 .B enable
 Write the site from nginx.env and enable it, for example after changing nginx.env or to use
 a certificate of your own (TLS_CERT and TLS_KEY). Refuses, leaving nginx as it was, when
-the settings are invalid, the certificate is missing, expired, not valid for SERVER_NAME or
-does not match its key, the site file exists but was not written by
+the settings are invalid, openssl is not installed (it checks the certificate), the
+certificate is missing, expired, not valid for SERVER_NAME or does not match its key, the site file exists but was not written by
 .BR immich-nginx ,
 or
 .B nginx \-t
@@ -66,12 +85,21 @@ rejects the result.
 Disable the site (the file stays).
 .TP
 .B status
-Show whether the site is enabled, its settings, the certificate and how it is renewed.
+Show whether the site is enabled, its settings, the certificate (with the days left and the
+pair in use) and how it is renewed.
 .TP
 .B renew
 Reissue the certificate from the same CA when it expires within 30 days
 .RB ( \-\-force :
-now). The previous certificate stays in use if anything fails.
+now; any other argument is refused). The previous certificate stays in use if anything
+fails, including nginx rejecting the new one. A renewal from an intermediate CA with no
+ROOT in
+.I renew.env
+is refused. Only one
+.B setup-tls
+or
+.B renew
+runs at a time.
 .SH FILES
 .TP
 .I /etc/immich/nginx.env
@@ -81,7 +109,19 @@ HSTS_MAX_AGE, MAX_BODY. Written once by the package and never changed by upgrade
 .I /etc/immich/tls
 Certificates issued by
 .BR setup-tls ,
-and the renewal settings (renew.env).
+and the renewal settings (renew.env). Each issued pair is in its own directory,
+.IR versions/<id>/ ,
+taken into use by switching the
+.I current
+symlink in one step;
+.I fullchain.pem
+and
+.I privkey.pem
+are links into it. Once the site works with a new pair, only that pair is kept. Plain files
+from older package versions are moved into this layout by the next
+.B renew
+or
+.BR setup-tls .
 .SH NOTES
 Every device must trust the CA. Immich also keeps answering without TLS on port 2283;
 IMMICH_HOST=127.0.0.1 in

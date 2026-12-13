@@ -6,11 +6,16 @@
 #                          /etc/immich/nginx.env and enable it (again after a change)
 #   immich-nginx disable   disable the site (the file stays)
 #   immich-nginx status    show whether it is enabled, its settings and the certificate
-#   immich-nginx setup-tls --ca CA.pem --ca-key CA-key.pem [--name NAME] [--timer] [--force]
+#   immich-nginx setup-tls --ca CA.pem --ca-key CA-key.pem [--root ROOT.pem [--chain CHAIN.pem]]
+#                          [--name NAME] [--timer] [--force]
 #                          issue a certificate for NAME (a host name or an IPv4 address;
 #                          default: SERVER_NAME in nginx.env) signed by an existing CA (e.g.
 #                          mkcert's rootCA.pem / rootCA-key.pem, see `mkcert -CAROOT`), store
-#                          it in /etc/immich/tls and enable the site. --timer also
+#                          it in /etc/immich/tls and enable the site. For an intermediate CA
+#                          (the root key stays offline) give it as --ca and the root your
+#                          devices trust as --root (required then: the served chain is checked
+#                          against it, the root's limits included); --chain adds any
+#                          certificates between the intermediate and the root. --timer also
 #                          enables the daily renewal timer (off by default: then run renew
 #                          yourself before it expires)
 #   immich-nginx renew [--force]
@@ -38,6 +43,9 @@ RENEW_CONF=$TLS_DIR/renew.env
 ISSUED_MARK=$TLS_DIR/.issued-by-immich-nginx
 DEF_CERT=$TLS_DIR/fullchain.pem
 DEF_KEY=$TLS_DIR/privkey.pem
+VERSIONS=$TLS_DIR/versions
+CURRENT=$TLS_DIR/current
+PREV=
 
 get() {  # get FILE KEY: last KEY=value, quotes stripped (files are data, never sourced)
     sed -n "s/^[[:space:]]*$2=//p" "$1" 2>/dev/null | tail -n 1 | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']\$//"
@@ -100,7 +108,7 @@ load() {
 check_cert() {
     [ -f "$TLS_CERT" ] || die "certificate $TLS_CERT not found (TLS_CERT in $SETTINGS)"
     [ -f "$TLS_KEY" ] || die "private key $TLS_KEY not found (TLS_KEY in $SETTINGS)"
-    command -v openssl >/dev/null || { echo "immich-nginx: warning: openssl missing, certificate not checked" >&2; return 0; }
+    command -v openssl >/dev/null || die "openssl is needed to check the certificate (apt install openssl)"
     openssl x509 -in "$TLS_CERT" -noout 2>/dev/null || die "$TLS_CERT is not a PEM certificate"
     [ "$(openssl x509 -in "$TLS_CERT" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$TLS_KEY" -pubout 2>/dev/null)" ] \
         || die "$TLS_KEY is not the key of $TLS_CERT"
@@ -177,8 +185,12 @@ disable() {
 }
 
 # ---------------------------------------------------------------- certificates from your CA
-check_ca() {  # check_ca CA KEY: a CA certificate, the key is its key, valid for DAYS more
-    local ca=$1 key=$2
+self_signed() { [ "$(openssl x509 -in "$1" -noout -subject_hash)" = "$(openssl x509 -in "$1" -noout -issuer_hash)" ]; }
+fpr() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null; }
+
+check_ca() {  # check_ca CA KEY CHAIN ROOT: a CA certificate, the key is its key, valid for DAYS
+    # more; an intermediate must lead to ROOT (through CHAIN) as devices check it
+    local ca=$1 key=$2 chain=${3:-} root=${4:-} out
     command -v openssl >/dev/null || die "openssl is not installed (apt install openssl)"
     [ -f "$ca" ] || die "CA certificate $ca not found"
     [ -r "$key" ] && [ -f "$key" ] || die "CA key $key not found or not readable"
@@ -189,13 +201,57 @@ check_ca() {  # check_ca CA KEY: a CA certificate, the key is its key, valid for
         || die "$key is not the key of $ca"
     openssl x509 -in "$ca" -noout -checkend $((DAYS * 86400)) >/dev/null 2>&1 \
         || die "$ca expires within $DAYS days: a certificate from it would outlive it"
+    if self_signed "$ca"; then
+        [ -z "$chain" ] || die "--chain is only for an intermediate CA; $ca is a root"
+        [ -z "$root" ] || [ "$(fpr "$root")" = "$(fpr "$ca")" ] || die "$ca is itself a root; --root $root is a different certificate"
+        return 0
+    fi
+    # an intermediate: devices trust the root, so check the whole way up to it
+    [ -n "$root" ] || die "$ca is an intermediate CA: give the root your devices trust as --root ROOT.pem"
+    [ -f "$root" ] && openssl x509 -in "$root" -noout 2>/dev/null || die "root $root is not a PEM certificate"
+    self_signed "$root" || die "--root $root is not a root (self-signed) certificate"
+    if [ -n "$chain" ]; then
+        [ -f "$chain" ] && openssl x509 -in "$chain" -noout 2>/dev/null || die "chain $chain is not a PEM certificate file"
+    fi
+    out=$(openssl verify -CAfile "$root" ${chain:+-untrusted "$chain"} "$ca" 2>&1) \
+        || die "$ca does not lead to the root $root${chain:+ (through $chain)}: $(tail -n 2 <<<"$out" | head -n 1)"
+}
+verify_served() {  # verify_served FULLCHAIN ROOT: the chain exactly as nginx serves it, checked
+    # as a device trusting only ROOT checks it (path length, name constraints); prints the reason
+    openssl verify -CAfile "$2" -untrusted "$1" "$1" 2>&1
 }
 
-issue() {  # issue NAME CA KEY: new key + certificate into TLS_DIR (atomically, old kept on failure)
-    local name=$1 ca=$2 cakey=$3 w
+# Layout: each issued pair in its own directory, chosen by one symlink, so a crash can never
+# leave a new key next to an old certificate:
+#   versions/<id>/{fullchain.pem,privkey.pem}   current -> versions/<id>
+#   fullchain.pem -> current/fullchain.pem      privkey.pem -> current/privkey.pem
+lock() {  # one setup-tls/renew at a time (the timer and a manual run must not interleave)
     install -d -o root -g root -m 0750 "$TLS_DIR"
-    rm -rf "$TLS_DIR"/.new.*     # left by an interrupted run
-    w=$(mktemp -d "$TLS_DIR/.new.XXXXXX")
+    exec 9>"$TLS_DIR/.lock"
+    flock -n 9 || die "another setup-tls or renew is running (lock $TLS_DIR/.lock); try again later"
+}
+swap_link() {  # swap_link TARGET LINK: point LINK at TARGET in one rename
+    ln -sfn "$1" "$2.tmp"; mv -fT "$2.tmp" "$2"
+}
+migrate_layout() {  # plain files from older package versions -> versions/flat-<date> + links
+    rm -f "$TLS_DIR/.prev-cert" "$TLS_DIR/.prev-key"
+    { [ -f "$DEF_CERT" ] && [ ! -L "$DEF_CERT" ] && [ -f "$DEF_KEY" ] && [ ! -L "$DEF_KEY" ]; } || return 0
+    local v; v=flat-$(date -u -r "$DEF_CERT" +%Y%m%dT%H%M%SZ)
+    install -d -m 0750 "$VERSIONS"; rm -rf "${VERSIONS:?}/$v"; install -d -m 0750 "$VERSIONS/$v"
+    cp -p "$DEF_CERT" "$VERSIONS/$v/fullchain.pem"; cp -p "$DEF_KEY" "$VERSIONS/$v/privkey.pem"
+    chmod 0600 "$VERSIONS/$v/privkey.pem"
+    # same contents behind each link: nginx sees a matching pair at every step
+    swap_link "versions/$v" "$CURRENT"
+    swap_link current/fullchain.pem "$DEF_CERT"; swap_link current/privkey.pem "$DEF_KEY"
+}
+
+issue() {  # issue NAME CA KEY CHAIN ROOT: new pair in versions/, switched to in one step; sets PREV
+    local name=$1 ca=$2 cakey=$3 chain=$4 root=$5 w v out
+    migrate_layout
+    install -d -m 0750 "$VERSIONS"
+    # left by an interrupted run
+    rm -rf "${VERSIONS:?}"/.new.* "${TLS_DIR:?}"/.new.* "${TLS_DIR:?}"/*.tmp
+    w=$(mktemp -d "$VERSIONS/.new.XXXXXX")
     printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature,keyEncipherment" \
         "extendedKeyUsage=serverAuth" "subjectAltName=$(if is_ipv4 "$name"; then echo "IP:$name"; else echo "DNS:$name"; fi)" \
         "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid,issuer" > "$w/ext.cnf"
@@ -203,31 +259,50 @@ issue() {  # issue NAME CA KEY: new key + certificate into TLS_DIR (atomically, 
            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$w/privkey.pem" 2>"$w/err" &&
            openssl req -new -key "$w/privkey.pem" -subj "/O=immich-nginx/CN=$name" -out "$w/req.csr" 2>"$w/err" &&
            openssl x509 -req -in "$w/req.csr" -CA "$ca" -CAkey "$cakey" -set_serial "0x$(openssl rand -hex 16)" \
-               -days "$DAYS" -sha256 -extfile "$w/ext.cnf" -out "$w/fullchain.pem" 2>"$w/err" ); then
-        local err; err=$(cat "$w/err" 2>/dev/null); rm -rf "$w"
+               -days "$DAYS" -sha256 -extfile "$w/ext.cnf" -out "$w/cert.pem" 2>"$w/err" ); then
+        local err; err=$(cat "$w/err" 2>/dev/null); rm -rf "${w:?}"
         die "issuing the certificate failed: $err"
     fi
-    if ! openssl verify -CAfile "$ca" "$w/fullchain.pem" >/dev/null 2>&1; then
-        rm -rf "$w"; die "the new certificate does not verify against $ca"
+    # served chain: the certificate, then the CA unless it is a root, then --chain
+    { cat "$w/cert.pem"; self_signed "$ca" || cat "$ca"; [ -z "$chain" ] || cat "$chain"; } > "$w/fullchain.pem"
+    # checked the way devices check it: the served chain up to the root, with every CA's
+    # limits (path length, name constraints); nothing changes when it fails
+    if ! out=$(verify_served "$w/fullchain.pem" "${root:-$ca}"); then
+        rm -rf "${w:?}"; die "devices would reject the new certificate (${root:-$ca}): $(grep -m1 '^error' <<<"$out" || tail -n 1 <<<"$out")"
     fi
-    chmod 0644 "$w/fullchain.pem"; chmod 0600 "$w/privkey.pem"
-    # keep the previous pair until the site works with the new one
-    [ -f "$DEF_CERT" ] && cp -p "$DEF_CERT" "$TLS_DIR/.prev-cert" && cp -p "$DEF_KEY" "$TLS_DIR/.prev-key"
-    mv -f "$w/privkey.pem" "$DEF_KEY"; mv -f "$w/fullchain.pem" "$DEF_CERT"
-    rm -rf "$w"
+    rm -f "$w/cert.pem" "$w/req.csr" "$w/ext.cnf" "$w/err"
+    chmod 0644 "$w/fullchain.pem"; chmod 0600 "$w/privkey.pem"; chmod 0750 "$w"
+    v=$(date -u +%Y%m%dT%H%M%SZ)-${w##*.}
+    mv -T "$w" "$VERSIONS/$v"
+    PREV=$(readlink "$CURRENT" 2>/dev/null || true)
+    swap_link "versions/$v" "$CURRENT"
+    [ "$(readlink "$DEF_CERT" 2>/dev/null)" = current/fullchain.pem ] || swap_link current/fullchain.pem "$DEF_CERT"
+    [ "$(readlink "$DEF_KEY" 2>/dev/null)" = current/privkey.pem ] || swap_link current/privkey.pem "$DEF_KEY"
 }
-restore_prev() {
-    if [ -f "$TLS_DIR/.prev-cert" ]; then mv -f "$TLS_DIR/.prev-cert" "$DEF_CERT"; mv -f "$TLS_DIR/.prev-key" "$DEF_KEY"
-    else rm -f "$DEF_CERT" "$DEF_KEY"; fi
+restore_prev() {  # back to the pair in use before issue (or to none)
+    local new; new=$(readlink "$CURRENT" 2>/dev/null || true)
+    if [ -n "$PREV" ]; then swap_link "$PREV" "$CURRENT"
+    else rm -f "$CURRENT" "$DEF_CERT" "$DEF_KEY"; fi
+    case $new in versions/?*) [ "$new" = "$PREV" ] || rm -rf "${TLS_DIR:?}/$new" ;; esac
+}
+prune() {  # once the site works with the new pair, only it stays (no old keys left around)
+    local cur d; cur=$(readlink "$CURRENT" 2>/dev/null || true)
+    for d in "${VERSIONS:?}"/*/; do
+        d=${d%/}; d=${d##*/}
+        [ -n "$d" ] && [ -d "$VERSIONS/$d" ] && [ "versions/$d" != "$cur" ] && rm -rf "${VERSIONS:?}/$d"
+    done
+    return 0
 }
 
 setup_tls() {
     need_root
-    local ca='' cakey='' name='' force=0 timer=0
+    local ca='' cakey='' chain='' root='' name='' force=0 timer=0
     while [ $# -gt 0 ]; do
         case $1 in
             --ca) ca=${2:-}; shift 2 ;;
             --ca-key) cakey=${2:-}; shift 2 ;;
+            --chain) chain=${2:-}; shift 2 ;;
+            --root) root=${2:-}; shift 2 ;;
             --name) name=${2:-}; shift 2 ;;
             --force) force=1; shift ;;
             --timer) timer=1; shift ;;
@@ -236,7 +311,10 @@ setup_tls() {
     done
     [ -n "$ca" ] && [ -n "$cakey" ] || die "setup-tls needs --ca CA.pem and --ca-key CA-key.pem"
     ca=$(readlink -f "$ca"); cakey=$(readlink -f "$cakey")
-    for f in "$ca" "$cakey"; do [[ $f =~ ^/[A-Za-z0-9._/-]+$ ]] || die "unsupported characters in path $f"; done
+    [ -z "$chain" ] || chain=$(readlink -f "$chain"); [ -z "$root" ] || root=$(readlink -f "$root")
+    for f in "$ca" "$cakey" ${chain:+"$chain"} ${root:+"$root"}; do
+        [[ $f =~ ^/[A-Za-z0-9._/-]+$ ]] || die "unsupported characters in path $f"
+    done
     [ -f "$SETTINGS" ] || die "$SETTINGS is missing"
     if [ -z "$name" ]; then
         name=$(get "$SETTINGS" SERVER_NAME); name=${name%% *}
@@ -254,8 +332,9 @@ setup_tls() {
         fi
     fi
     DAYS=${DAYS:-397}
-    check_ca "$ca" "$cakey"
-    issue "$name" "$ca" "$cakey"
+    lock
+    check_ca "$ca" "$cakey" "$chain" "$root"
+    issue "$name" "$ca" "$cakey" "$chain" "$root"
     local old_settings; old_settings=$(cat "$SETTINGS")
     set_kv "$SETTINGS" TLS_CERT "$DEF_CERT"; set_kv "$SETTINGS" TLS_KEY "$DEF_KEY"
     local cur_name; cur_name=$(get "$SETTINGS" SERVER_NAME)
@@ -264,8 +343,9 @@ setup_tls() {
         restore_prev; printf '%s\n' "$old_settings" > "$SETTINGS"
         die "the site could not be enabled with the new certificate; previous certificate and settings restored"
     fi
-    rm -f "$TLS_DIR/.prev-cert" "$TLS_DIR/.prev-key"
-    printf 'CA=%s\nCA_KEY=%s\nNAME=%s\nDAYS=%s\nRENEW_BEFORE=30\n' "$ca" "$cakey" "$name" "$DAYS" > "$RENEW_CONF.new"
+    prune
+    printf 'CA=%s\nCA_KEY=%s\nCHAIN=%s\nROOT=%s\nNAME=%s\nDAYS=%s\nRENEW_BEFORE=30\n' \
+        "$ca" "$cakey" "$chain" "$root" "$name" "$DAYS" > "$RENEW_CONF.new"
     chmod 0600 "$RENEW_CONF.new"; mv -f "$RENEW_CONF.new" "$RENEW_CONF"
     : > "$ISSUED_MARK"
     if [ "$timer" = 1 ]; then
@@ -279,29 +359,39 @@ setup_tls() {
     else
         say "renewal: manual; run 'immich-nginx renew' before it expires (or setup-tls again with --timer)"
     fi
-    say "Every device must trust $ca (with mkcert: install rootCA.pem on phones and other computers)."
+    say "Every device must trust ${root:-$ca} (with mkcert: install rootCA.pem on phones and other computers)."
     say "For shared links, set Administration -> Settings -> Server -> External domain to https://$name"
 }
 
 renew() {
     need_root
-    local force=0; [ "${1:-}" = --force ] && force=1
+    local force=0
+    case $# in
+        0) ;;
+        1) [ "$1" = --force ] || die "renew: unknown option $1 (usage: immich-nginx renew [--force])"; force=1 ;;
+        *) die "usage: immich-nginx renew [--force]" ;;
+    esac
     [ -f "$RENEW_CONF" ] || { say "no certificate issued by setup-tls: nothing to renew"; return 0; }
-    local ca cakey name before
+    local ca cakey chain root name before
     ca=$(get "$RENEW_CONF" CA); cakey=$(get "$RENEW_CONF" CA_KEY); name=$(get "$RENEW_CONF" NAME)
+    chain=$(get "$RENEW_CONF" CHAIN); root=$(get "$RENEW_CONF" ROOT)
     DAYS=$(get "$RENEW_CONF" DAYS); before=$(get "$RENEW_CONF" RENEW_BEFORE); before=${before:-30}
     [[ $DAYS =~ ^[0-9]+$ && $before =~ ^[0-9]+$ ]] || die "$RENEW_CONF: bad DAYS or RENEW_BEFORE"
     if [ "$force" = 0 ] && [ -f "$DEF_CERT" ] && openssl x509 -in "$DEF_CERT" -noout -checkend $((before * 86400)) >/dev/null 2>&1; then
         say "certificate for $name valid until $(openssl x509 -in "$DEF_CERT" -noout -enddate | cut -d= -f2): not due"
         return 0
     fi
-    check_ca "$ca" "$cakey"
-    issue "$name" "$ca" "$cakey"
+    lock
+    if [ -z "$root" ] && [ -f "$ca" ] && command -v openssl >/dev/null && ! self_signed "$ca" 2>/dev/null; then
+        die "$ca is an intermediate CA and $RENEW_CONF names no ROOT: run setup-tls again with --root ROOT.pem"
+    fi
+    check_ca "$ca" "$cakey" "$chain" "$root"
+    issue "$name" "$ca" "$cakey" "$chain" "$root"
     if ! IMMICH_NGINX_QUIET=$QUIET "$0" enable; then
         restore_prev
         die "the site rejected the renewed certificate; the previous one is restored"
     fi
-    rm -f "$TLS_DIR/.prev-cert" "$TLS_DIR/.prev-key"
+    prune
     say "renewed the certificate for $name (until $(openssl x509 -in "$DEF_CERT" -noout -enddate | cut -d= -f2))"
 }
 
@@ -316,11 +406,15 @@ status() {
     [ "$DIRECT" = 0 ] || echo "note: Immich also answers without TLS on port ${UPSTREAM##*:} of every address (IMMICH_HOST=127.0.0.1 in $IMMICH_ENV limits it to nginx)"
     if [ -f "$TLS_CERT" ] && command -v openssl >/dev/null; then
         openssl x509 -in "$TLS_CERT" -noout -subject -enddate 2>/dev/null | sed 's/^/  /'
+        local end; end=$(openssl x509 -in "$TLS_CERT" -noout -enddate 2>/dev/null | cut -d= -f2)
+        [ -z "$end" ] || echo "  $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 )) days left"
     fi
+    [ ! -L "$CURRENT" ] || echo "  pair in use: $TLS_DIR/$(readlink "$CURRENT")"
     if [ -f "$RENEW_CONF" ]; then
         local cakey; cakey=$(get "$RENEW_CONF" CA_KEY)
         if timer_on; then echo "renewal: automatic (immich-tls-renew.timer), from $(get "$RENEW_CONF" CA)"
         else echo "renewal: manual (timer off; run immich-nginx renew before expiry), from $(get "$RENEW_CONF" CA)"; fi
+        [ -z "$(get "$RENEW_CONF" ROOT)" ] || echo "  root devices trust: $(get "$RENEW_CONF" ROOT)"
         [ -r "$cakey" ] || echo "WARNING: the CA key $cakey is not readable: the certificate will not be renewed (run setup-tls again with its new place)"
     else
         echo "renewal: none (certificate not issued by setup-tls)"

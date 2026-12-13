@@ -418,7 +418,27 @@ sudo immich-nginx setup-tls --name photos.home \
 timer. Or bring your own certificate: `TLS_CERT`/`TLS_KEY` in `/etc/immich/nginx.env`,
 then `sudo immich-nginx enable`. The site proxies websockets, passes uploads of any size
 straight through, redirects HTTP to HTTPS and sends HSTS; `enable` refuses a missing,
-expired or mismatched certificate and never overwrites a site file it did not write.
+expired or mismatched certificate (and refuses without `openssl`, rather than skip those
+checks) and never overwrites a site file it did not write. `status` shows the days left and
+the pair in use.
+
+Better: keep your root CA key off the server. Make an intermediate CA for it (signed by your
+root, `pathlen:0`), and give that to `setup-tls --ca` / `--ca-key`, with the root certificate
+as `--root` (required; each new certificate is checked up to it as devices check it, path
+length and name constraints included, before anything changes, and the root is recorded for
+renewals). The site then serves the certificate plus the intermediate (`--chain` adds more),
+and your devices still trust only the root. mkcert's root can't do this: it is made with
+`pathlen:0`, so devices reject anything below an intermediate of it (`setup-tls` refuses with
+"path length constraint exceeded"). A stolen server then gives away only the intermediate,
+which you can stop using.
+
+Each issued pair goes into its own directory under `/etc/immich/tls/versions/`, taken into use
+by switching one `current` symlink (`fullchain.pem` and `privkey.pem` stay where `nginx.env`
+names them, as links into it): a crash never pairs a new key with an old certificate, a pair
+nginx rejects is switched back and deleted, only the pair in use is kept, and the timer and a
+manual run never interleave (a lock). Certificates from older package versions are moved into
+this layout by the next `renew` or `setup-tls`, never by the upgrade itself; until then they
+keep working.
 
 Before `setup-tls`, check `/etc/immich/nginx.env` (written once, never changed by upgrades):
 
@@ -522,10 +542,13 @@ lib/prune.sh              workspace bookkeeping for --prune
 lib/js-license-inventory.mjs  per-package JavaScript licence list
 packaging/                DEBIAN scripts, systemd units, helpers, immich-admin, immich-nginx
                           (with its site template and settings), man pages, doc templates
-tests/nginx-test.sh       HTTPS site, setup-tls, renewal, the settings check, remove and
-                          install again, purge, on an installed package (test machine only)
+tests/nginx-test.sh       HTTPS site, setup-tls, renewal (also from intermediate CAs, and
+                          renewals that fail and must keep the pair in use), the move from the
+                          older certificate layout, the settings check, remove and install
+                          again, purge, on an installed package (test machine only)
 tests/upgrade-test.sh     upgrade from the previous release through a signed repository:
-                          version, login, settings, drop-in and pre-upgrade dump (test machine only)
+                          version, login, settings, drop-in, pre-upgrade dump and an HTTPS site
+                          issued by the old package (test machine only)
 lib/provenance.py         writes <deb>.provenance.json
 upstream-reviewed/        reviewed upstream recipes (AGPL-3.0, see its NOTICE)
 upstream-reviewed/releases  reviewed Immich releases and the commit of each tag
