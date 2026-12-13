@@ -124,7 +124,8 @@ fi
 trap 'trap - INT TERM HUP; echo "interrupted; stopping all build processes" >&2; kill -TERM 0 2>/dev/null; exit 130' INT TERM HUP
 # SOURCE_DATE_EPOCH from the environment dates a new changelog entry (and so every timestamp
 # in the package); without it the entry gets the current time. Two builds of the same inputs
-# with the same SOURCE_DATE_EPOCH, even in empty workspaces, give identical packages.
+# with the same SOURCE_DATE_EPOCH and the same build history (the package's changelog holds
+# every earlier entry of its workspace), e.g. both in empty workspaces, give identical packages.
 ENTRY_EPOCH=${SOURCE_DATE_EPOCH:-}; unset SOURCE_DATE_EPOCH
 [[ -z $ENTRY_EPOCH || $ENTRY_EPOCH =~ ^[0-9]+$ ]] || { echo "SOURCE_DATE_EPOCH must be a number of seconds" >&2; exit 2; }
 
@@ -863,7 +864,8 @@ fi
 KIT_COMMIT=""
 if command -v git >/dev/null && git -C "$KIT" -c safe.directory="$KIT" rev-parse HEAD >/dev/null 2>&1; then
   KIT_COMMIT=$(git -C "$KIT" -c safe.directory="$KIT" rev-parse HEAD)
-  [ -z "$(git -C "$KIT" -c safe.directory="$KIT" status --porcelain --untracked-files=no)" ] || KIT_COMMIT+="+dirty"
+  # untracked files too: one in packaging/ or lib/ goes into the build (ignored ones do not count)
+  [ -z "$(git -C "$KIT" -c safe.directory="$KIT" status --porcelain)" ] || KIT_COMMIT+="+dirty"
 fi
 PROV_DEB=$(basename "$IDEB") PROV_DEB_SHA256=$(cut -d' ' -f1 "$IDEB.sha256") PROV_DEB_VERSION=$DEB_VERSION \
 PROV_DEB_ARCH=$DEB_ARCH PROV_DIST=$DIST PROV_SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH PROV_VERSION=$VERSION \

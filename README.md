@@ -135,8 +135,12 @@ of the build script (its help text) do not count. Builds are
 reproducible: every timestamp is the changelog date, so rebuilding identical inputs gives a
 byte-identical package, which the publish script accepts as already published. A new
 changelog entry is dated now, or from `SOURCE_DATE_EPOCH` if it is set (CI sets the kit
-commit's date), so that builds of the same kit commit in different workspaces give the
-same package; an entry is never dated before the one it follows.
+commit's date); an entry is never dated before the one it follows (then one second after
+it). The package's changelog holds every earlier entry of its workspace, so builds of the
+same kit commit in different workspaces give the same package when they also share the
+build history: the same releases built in the same order with the same `SOURCE_DATE_EPOCH`,
+as in CI's two workspaces, or both from empty workspaces. A workspace with a different
+history gives a different (equally valid) package.
 
 Each package gets `<deb>.provenance.json` next to it: the package's checksum and date, the
 upstream release, tag, commit and base-images commit it was built from, the bundled
