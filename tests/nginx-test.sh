@@ -286,12 +286,14 @@ t "  the HTTPS site still works" bash -c "${cc[*]} https://immich.test:8443$PING
 t "  the renewal timer is enabled and running again" bash -c "systemctl is-enabled --quiet immich-tls-renew.timer && systemctl is-active --quiet immich-tls-renew.timer"
 
 section "6. Purge (then reinstall)"
+# a link spelled differently but naming the same site file is still the package's own
+sudo ln -sfn ../../nginx/sites-available/immich /etc/nginx/sites-enabled/immich
 sudo apt-get purge -y immich > "$T/purge.log" 2>&1
 t "purge removes the certificates setup-tls issued" bash -c "! sudo test -e $TLS"
 t "purge removes nginx.env" bash -c "! sudo test -e $NG"
 t "purge keeps immich.env (database credentials)" sudo test -f $ENV
 t "purge leaves no renewal timer enabled" bash -c "! test -L /etc/systemd/system/timers.target.wants/immich-tls-renew.timer"
-t "purge removes the nginx site and its link" bash -c "! test -e /etc/nginx/sites-available/immich && ! test -L /etc/nginx/sites-enabled/immich"
+t "purge removes the nginx site and its link (also one spelled ../../nginx/...)" bash -c "! test -e /etc/nginx/sites-available/immich && ! test -L /etc/nginx/sites-enabled/immich"
 t "nginx still valid after the purge" sudo nginx -t
 sudo apt-get install -y "$DEB" > "$T/reinstall2.log" 2>&1; rc=$?
 t "reinstall after the purge" bash -c "[ $rc = 0 ] && $(declare -f up); up"

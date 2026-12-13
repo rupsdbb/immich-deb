@@ -112,6 +112,15 @@ for st in partial-file pool by-hash indexes Release Release.gpg; do
   prev=$v; n=$((n + 1))
 done
 
+echo "--- names that would reach outside the repository"
+before=$(sha256sum "$REPO/dists/trixie/InRelease")
+for opt in "--dist ../../escape" "--component ../../escape" "--arches amd64 ../../escape"; do
+  rc=0; publish "${opt%% *}" "${opt#* }" "$(mkdeb 2.0)" > "$T/name.log" 2>&1 || rc=$?
+  t "$opt is refused" bash -c "[ $rc != 0 ] && grep -q 'is not a plain name' '$T/name.log'"
+done
+t "  nothing was written outside it" bash -c "! test -e '$T/escape' && ! test -e '$REPO/escape' && ! find '$T' -name 'escape*' | grep -q ."
+t "  and the repository is unchanged" test "$(sha256sum "$REPO/dists/trixie/InRelease")" = "$before"
+
 echo "--- dependency ranges and alternatives"
 # A package whose range on another package of this repository no single version meets is
 # refused, and the repository stays as it was.

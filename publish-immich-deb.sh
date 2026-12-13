@@ -88,6 +88,17 @@ stage() {
   [ "${IMMICH_DEB_PUBLISH_STOP_AFTER:-}" = "$1" ] || return 0
   echo "STOPPED after stage '$1' (IMMICH_DEB_PUBLISH_STOP_AFTER)" >&2; exit 99
 }
+# Names that become directories under the repository (written as root) must each be one plain
+# path component: no '/', no '..', nothing that could reach outside it.
+one_component() {
+  [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9.+_~-]*$ ]] \
+    || die "$1 '$2' is not a plain name (letters, digits and . + _ ~ - only, starting with a letter or digit)"
+}
+one_component "distribution (--dist / DIST)" "$DIST"
+one_component "component (--component)" "$COMPONENT"
+[ -n "${ARCHES// /}" ] || die "no architectures (--arches)"
+for a in $ARCHES ${MIRROR_ARCHES:-}; do one_component "architecture" "$a"; done
+[ -z "${MIRROR_SUITE:-}" ] || one_component "MIRROR_SUITE" "$MIRROR_SUITE"
 [[ $PRUNE_POOL =~ ^[0-9]+$ ]] && { [ "$PRUNE_POOL" = 0 ] || [ "$PRUNE_POOL" -ge 2 ]; } \
   || die "--prune-pool takes a number of at least 2 (the previous version must stay for rollbacks)"
 REPO=$(realpath -m "$REPO")
@@ -228,6 +239,9 @@ for deb in "${DEBS[@]}"; do
   # passes it. Reading the whole data archive does not.
   dpkg-deb --fsys-tarfile "$deb" >/dev/null 2>&1 || die "$deb is truncated or damaged (its contents do not read back)"
   pkg=$(dpkg-deb -f "$deb" Package); ver=$(dpkg-deb -f "$deb" Version); arch=$(dpkg-deb -f "$deb" Architecture)
+  # (they name the file in the pool: Debian's syntax for them has no '/')
+  [[ $pkg =~ ^[a-z0-9][a-z0-9.+-]+$ ]] || die "$deb: invalid package name '$pkg'"
+  [[ $ver =~ ^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9.+~-]*$ ]] || die "$deb: invalid version '$ver'"
   [ "$arch" = all ] || [[ " $ARCHES " == *" $arch "* ]] \
     || die "$deb: architecture $arch is not indexed by this repository (--arches \"$ARCHES\")"
   # The build writes <deb>.sha256 only once every check passed: a package without it never
