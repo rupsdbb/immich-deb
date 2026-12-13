@@ -69,16 +69,19 @@ done
 A=$T/apt; mkdir -p "$A/lists/partial" "$A/cache/archives/partial" "$A/etc/sources.list.d" "$A/etc/preferences.d"
 printf 'Types: deb\nURIs: http://127.0.0.1:%s/immich\nSuites: trixie\nComponents: main\nArchitectures: amd64\nSigned-By: %s\n' \
   "$PORT" "$T/keyring.gpg" > "$A/etc/sources.list.d/test.sources"
+# APT::Sandbox::User=root: run as root (CI containers), apt would download as its _apt user,
+# which cannot write into this test's temporary directory, and warn about it.
 APT=(apt-get -o Dir::Etc="$A/etc" -o Dir::Etc::sourcelist=/dev/null -o Dir::State="$A" \
-  -o Dir::State::status=/dev/null -o Dir::Cache="$A/cache" -o Debug::NoLocking=1 -o APT::Architecture=amd64)
+  -o Dir::State::status=/dev/null -o Dir::Cache="$A/cache" -o Debug::NoLocking=1 -o APT::Architecture=amd64 \
+  -o APT::Sandbox::User=root)
 t "apt update over HTTP" "${APT[@]}" update
 t "apt fetched the index by-hash/SHA512 (200)" grep -qE "by-hash/SHA512/[0-9a-f]+ HTTP/[0-9.]+\" 200" "$T/http.log"
 t "apt sees version 2.0" sh -c "$(printf '%q ' "${APT[@]}") -s install publish-test-dummy | grep -q 'publish-test-dummy (2.0'"
 
 # Version apt sees as the newest publish-test-dummy (empty if apt update fails or warns).
 seen() {
-  "${APT[@]}" update > "$T/apt-update.log" 2>&1 || return 0
-  ! grep -qE '^(W|E):' "$T/apt-update.log" || return 0
+  "${APT[@]}" update > "$T/apt-update.log" 2>&1 || { sed 's/^/    apt: /' "$T/apt-update.log" >&2; return 0; }
+  ! grep -qE '^(W|E):' "$T/apt-update.log" || { grep -E '^(W|E):' "$T/apt-update.log" | sed 's/^/    apt: /' >&2; return 0; }
   "${APT[@]}" -s install publish-test-dummy 2>/dev/null | sed -n 's/^Inst publish-test-dummy (\([^ ]*\) .*/\1/p'
 }
 
