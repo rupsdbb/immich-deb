@@ -111,8 +111,9 @@ REPO=$(realpath -m "$REPO")
 [ ! -L "$REPO" ] && [ "$(stat -c %u "$REPO")" = 0 ] && (( (8#$(stat -c %a "$REPO") & 8#022) == 0 )) \
   || die "$REPO must be a directory owned by root that only root can write to"
 LOCK=$REPO/.publish.lock
-[ -f "$LOCK" ] || sudo install -o root -g root -m 0644 /dev/null "$LOCK"
-[ ! -L "$LOCK" ] || die "$LOCK is a symbolic link"
+[ ! -L "$LOCK" ] || die "$LOCK is a symbolic link"   # also a dangling one: checked before creating
+[ -e "$LOCK" ] || sudo install -o root -g root -m 0644 /dev/null "$LOCK"
+[ -f "$LOCK" ] && [ ! -L "$LOCK" ] || die "$LOCK is not a regular file"
 exec 8<"$LOCK" || die "cannot open the publish lock $LOCK"
 flock -n 8 || die "another publish to $REPO is running"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT

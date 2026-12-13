@@ -126,6 +126,10 @@ t "the lock is a root-owned regular file, not group/other-writable" \
 L2=$T/linked-repo; mkdir -p "$L2/pool" "$L2/dists"; ln -s /etc/hostname "$L2/.publish.lock"
 rc=0; "$T/kit/publish-immich-deb.sh" --repo "$L2" --keyring "$T/keyring.gpg" --unchecked "$(mkdeb 2.0)" > "$T/lock2.log" 2>&1 || rc=$?
 t "a link in place of the lock is refused" bash -c "[ $rc != 0 ] && grep -q 'is a symbolic link' '$T/lock2.log'"
+rm "$L2/.publish.lock"; ln -s "$T/no-such-file" "$L2/.publish.lock"
+rc=0; "$T/kit/publish-immich-deb.sh" --repo "$L2" --keyring "$T/keyring.gpg" --unchecked "$(mkdeb 2.0)" > "$T/lock2.log" 2>&1 || rc=$?
+t "a dangling link in place of the lock is refused" bash -c "[ $rc != 0 ] && grep -q 'is a symbolic link' '$T/lock2.log'"
+t "  and left as it was (still a link, its target not created)" bash -c "[ -L '$L2/.publish.lock' ] && ! test -e '$T/no-such-file'"
 chmod 0777 "$L2"; rm "$L2/.publish.lock"
 rc=0; "$T/kit/publish-immich-deb.sh" --repo "$L2" --keyring "$T/keyring.gpg" --unchecked "$(mkdeb 2.0)" > "$T/lock3.log" 2>&1 || rc=$?
 t "a repository others can write to is refused" bash -c "[ $rc != 0 ] && grep -q 'only root can write to' '$T/lock3.log'"
