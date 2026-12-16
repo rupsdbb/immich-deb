@@ -41,7 +41,7 @@ concurrency:
 env:
   # The newest release in upstream-reviewed/releases (the README badge reads it from here; the
   # build job checks that the two agree). Raise it together with an --accept-upstream commit.
-  IMMICH_VERSION: "3.4.2"
+  IMMICH_VERSION: "3.4.3"
   MAINTAINER: "immich-deb CI <ci@example.invalid>"
 
 jobs:
