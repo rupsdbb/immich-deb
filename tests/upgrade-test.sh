@@ -135,7 +135,31 @@ sed -i '/^IMMICH_MEDIA_LOCATION=/d' "$ENV"; echo 'IMMICH_MEDIA_LOCATION=/data/im
 t "postinst configure with media in /data/immich/upload" /var/lib/dpkg/info/immich.postinst configure "$NEWV"
 t "  creates a drop-in for it" grep -qx 'ReadWritePaths="-/data/immich/upload"' "$MLC"
 t "  which the unit applies" bash -c "systemctl show -p ReadWritePaths immich | grep -q /data/immich/upload"
-cp -p "$T/immich.env.saved" "$ENV"; rm -f "$MLC"; rm -rf /data/immich; rmdir /data 2>/dev/null || true; systemctl daemon-reload
+rm -f "$MLC"
+# An empty "ReadWritePaths=" resets the list: a path named only before a reset is not allowed.
+D=/etc/systemd/system/immich.service.d
+printf '[Service]\nReadWritePaths=/data/immich\n' > "$D/10-media.conf"
+printf '[Service]\nReadWritePaths=\n' > "$D/99-restrictions.conf"
+t "a path named before a reset (10-media.conf, then 99-restrictions.conf) is not taken as allowed" \
+  bash -c "/var/lib/dpkg/info/immich.postinst configure '$NEWV' >/dev/null 2>&1 && grep -qx 'ReadWritePaths=\"-/data/immich/upload\"' '$MLC'"
+t "  the drop-in (read after the reset) applies" bash -c "systemctl show -p ReadWritePaths immich | grep -q /data/immich/upload"
+rm -f "$MLC" "$D/10-media.conf" "$D/99-restrictions.conf"
+printf '[Service]\nReadWritePaths=\n' > "$D/zz-reset.conf"
+/var/lib/dpkg/info/immich.postinst configure "$NEWV" > "$T/reset.log" 2>&1; rc=$?
+t "a reset read after media-location.conf is reported" bash -c "[ $rc = 0 ] && test -f '$MLC' && grep -q 'resets ReadWritePaths=' '$T/reset.log'"
+rm -f "$MLC" "$D/zz-reset.conf"
+# Without a running systemd (a chroot), postinst reads the drop-ins itself, with the same rule.
+printf '[Service]\nReadWritePaths=/data/immich\n' > "$D/10-media.conf"
+printf '[Service]\nReadWritePaths=\n' > "$D/99-restrictions.conf"
+t "without systemd: a path named before a reset is not taken as allowed either" \
+  bash -c "unshare -m sh -c 'mount -t tmpfs tmpfs /run/systemd && /var/lib/dpkg/info/immich.postinst configure $NEWV' >/dev/null 2>&1; grep -qx 'ReadWritePaths=\"-/data/immich/upload\"' '$MLC'"
+rm -f "$MLC" "$D/10-media.conf" "$D/99-restrictions.conf"
+# The administrator's own reset followed by the media path (in one file) allows it: nothing written.
+printf '[Service]\nReadWritePaths=\nReadWritePaths=/data/immich/upload\n' > "$D/50-own.conf"
+t "a reset followed by the media path allows it: no drop-in written" \
+  bash -c "/var/lib/dpkg/info/immich.postinst configure '$NEWV' >/dev/null 2>&1 && ! test -e '$MLC'"
+rm -f "$D/50-own.conf"
+cp -p "$T/immich.env.saved" "$ENV"; rm -rf /data/immich; rmdir /data 2>/dev/null || true; systemctl daemon-reload
 
 wipe
 printf '\n########## %s passed, %s failed\n' "$P" "$F"
