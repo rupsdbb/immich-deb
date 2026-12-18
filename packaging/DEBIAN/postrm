@@ -35,14 +35,25 @@ case "$1" in
         rm -f /etc/systemd/system/timers.target.wants/immich-tls-renew.timer
         tls=/etc/immich/tls
         if [ -f "$tls/.issued-by-immich-nginx" ]; then
-            rm -f "$tls/fullchain.pem" "$tls/privkey.pem" "$tls/renew.env" \
-                "$tls/.issued-by-immich-nginx" "$tls/.prev-cert" "$tls/.prev-key"
+            # (fullchain.pem and privkey.pem are links into current/, which points into
+            # versions/; certificates from older versions are plain files there)
+            rm -f "$tls/fullchain.pem" "$tls/privkey.pem" "$tls/current" "$tls/renew.env" \
+                "$tls/.issued-by-immich-nginx" "$tls/.lock" "$tls/.prev-cert" "$tls/.prev-key" \
+                "$tls"/*.tmp
+            rm -rf /etc/immich/tls/versions
             rmdir "$tls" 2>/dev/null || true
         fi
         rm -f /etc/immich/nginx.env
         if [ -f /etc/nginx/sites-available/immich ] &&
             head -n 1 /etc/nginx/sites-available/immich | grep -qF '# Written by immich-nginx (immich package)'; then
-            if [ -L /etc/nginx/sites-enabled/immich ]; then
+            # (only a link to this site file, however it is spelled: one pointing elsewhere is
+            # the administrator's)
+            ours_link=0
+            if [ -L /etc/nginx/sites-enabled/immich ] &&
+                [ "$(readlink -m /etc/nginx/sites-enabled/immich)" = "$(readlink -m /etc/nginx/sites-available/immich)" ]; then
+                ours_link=1
+            fi
+            if [ "$ours_link" = 1 ]; then
                 rm -f /etc/nginx/sites-enabled/immich
                 if nginx -t >/dev/null 2>&1; then
                     invoke-rc.d nginx reload || true

@@ -75,9 +75,9 @@ Sandbox and ImageMagick policy
   nodes, NVIDIA, Rockchip mpp_service and dma_heap).
   `systemd-analyze security immich` lists every setting.
 
-  Installations from earlier revisions of this package keep their media
-  directory /data/immich (their immich.env names it); the sandbox allows
-  it as well. A media directory elsewhere (IMMICH_MEDIA_LOCATION) must be
+  The package itself uses only /var/lib/immich/media. A media directory
+  elsewhere (IMMICH_MEDIA_LOCATION), also /data/immich of installations
+  from early revisions of this package, must be
   writable in the sandbox. When it is set before the package is installed or
   upgraded and no drop-in covers it yet, postinst creates
   /etc/systemd/system/immich.service.d/media-location.conf for it. That
@@ -139,7 +139,41 @@ HTTPS (nginx)
   must then stay where it is). Or use a certificate of your own: set
   TLS_CERT, TLS_KEY and SERVER_NAME in /etc/immich/nginx.env and
   run `sudo immich-nginx enable`. `sudo immich-nginx status` shows the
-  site, the certificate's expiry and the renewal. See immich-nginx(8).
+  site, the certificate's expiry (days left), the pair in use and the
+  renewal. See immich-nginx(8).
+
+  Keep the root key off this machine: whoever takes the server can use a
+  CA key found on it to issue certificates your devices trust for any
+  name. Make an intermediate CA for this server (signed by your root,
+  pathlen:0, and ideally nameConstraints limited to your domain), give
+  it as --ca/--ca-key with the root certificate as --root, and keep the
+  root key offline. The served chain is the certificate plus the
+  intermediate; --chain adds any further certificates between the
+  intermediate and the root. Devices keep trusting only the root.
+  --root is required for an intermediate: every new certificate is
+  checked up to it the way devices check it (path length, name
+  constraints) before anything changes, and it is recorded (ROOT= in
+  /etc/immich/tls/renew.env, CHAIN= for --chain) for renewals; a
+  renewal from an intermediate with no ROOT recorded is refused.
+  mkcert's root cannot have intermediates: it is made with pathlen:0,
+  so devices reject any certificate below an intermediate of it
+  (setup-tls refuses: "path length constraint exceeded"). Use mkcert's
+  root directly, or make your own root for this.
+
+  Layout: each issued pair is written to its own directory and taken
+  into use by switching one symlink, so a crash or a full disk never
+  leaves a new key next to an old certificate:
+    /etc/immich/tls/versions/<id>/{fullchain.pem,privkey.pem}
+                                          (directory 0750, key 0600)
+    /etc/immich/tls/current -> versions/<id>
+    /etc/immich/tls/{fullchain,privkey}.pem -> current/...
+                                          (what nginx.env names)
+  If nginx rejects the new pair, current is switched back and the new
+  pair deleted; once it works, older pairs are deleted. One setup-tls or
+  renew runs at a time (lock /etc/immich/tls/.lock). Certificates issued
+  by older package versions (plain files) are moved into this layout by
+  the next renew or setup-tls, never by a package upgrade; until then
+  they keep working as they are.
 
   On a machine with more than one network (a router above all), set
   LISTEN_HTTPS and LISTEN_HTTP in nginx.env to the LAN address, e.g.

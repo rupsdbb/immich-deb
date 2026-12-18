@@ -22,11 +22,13 @@ cat > "$T/kit/build-immich-deb.sh" <<'EOF'
 ws=${IMMICH_DEB_WORKSPACE:-}
 for ((i = 1; i <= $#; i++)); do [ "${!i}" = --workspace ] && { j=$((i + 1)); ws=${!j}; }; done
 case $STUB_MODE in
-  built) mkdir -p "$ws/state"; echo "LAST_VERSION=$1" > "$ws/state/last.env"
+  built) a=$(dpkg --print-architecture); mkdir -p "$ws/state/$a"; echo "LAST_UPSTREAM=$1" > "$ws/state/$a/last.env"
          echo "=== [00:00:01 +1s] Done: $ws/out/immich_$1-1_amd64.deb" ;;
   fail)  echo "ERROR: simulated build failure"; exit 1 ;;
-  drift) echo "ERROR: upstream build recipes changed since they were last reviewed (diff above, also in"
-         exit 1 ;;
+  drift) echo "STOPPED FOR REVIEW: upstream build recipes changed since they were last reviewed (diff above, also in"
+         exit 3 ;;
+  review) echo "STOPPED FOR REVIEW: release $1 is not yet reviewed. Read its release notes:"
+         exit 3 ;;
   busy)  echo "another build is running in $ws" >&2; exit 1 ;;   # its lock was taken after the watcher looked
 esac
 EOF
@@ -38,7 +40,8 @@ release() {  # release <tag> <hours-ago>: what GitHub's /releases/latest answers
   printf '{"tag_name": "%s", "published_at": "%s", "prerelease": false}\n' \
     "$1" "$(date -u -d "-$2 hours" +%Y-%m-%dT%H:%M:%SZ)" > "$T/release.json"
 }
-built() { echo "LAST_VERSION=$1" > "$WS/state/last.env"; rm -f "$WS/state/watch.env"; }
+ARCH=$(dpkg --print-architecture)
+built() { mkdir -p "$WS/state/$ARCH"; echo "LAST_UPSTREAM=$1" > "$WS/state/$ARCH/last.env"; rm -f "$WS/state/watch.env"; }
 
 PASS=0; FAIL=0; OUT=""; RC=0
 watch() {  # watch <stub-mode> [watcher args...]: run it, keep output and exit status
@@ -98,7 +101,15 @@ watch drift --retry
 check "--retry: build ran again" build_args "3.5.0 --prune 2"
 check "drift: exit 3" rc 3
 check "drift: tells how to accept the review" has "build-immich-deb.sh 3.5.0 --accept-upstream"
+check "drift: shows the build's reason" has "upstream build recipes changed"
 check "drift: recorded" state "TRIED=3.5.0 TRIED_RESULT=needs-review "
+
+echo "--- release not yet reviewed"
+watch review --retry
+check "unreviewed release: exit 3" rc 3
+check "unreviewed release: shows the build's reason" has "release 3.5.0 is not yet reviewed"
+check "unreviewed release: tells how to accept it" has "build-immich-deb.sh 3.5.0 --accept-upstream"
+check "unreviewed release: recorded" state "TRIED=3.5.0 TRIED_RESULT=needs-review "
 
 echo "--- successful build"
 watch built --retry
@@ -122,12 +133,16 @@ check "-- --workspace refused: no build" no_build
 built 3.5.0; watch built -- --revision 3
 check "-- --revision refused: exit 2" rc 2
 check "-- --revision refused: no build" no_build
-mkdir -p "$T/ws2/state"; echo "LAST_VERSION=3.4.2" > "$T/ws2/state/last.env"
-before=$(cat "$WS/state/watch.env" "$WS/state/last.env" 2>/dev/null)
+# ws2 is in the older state layout (state/last.env, LAST_VERSION): still read.
+mkdir -p "$T/ws2/state"; echo "LAST_VERSION=3.5.1" > "$T/ws2/state/last.env"
+watch built --workspace "$T/ws2"
+check "older state layout: its last build is read (nothing to do)" has "nothing to do"
+echo "LAST_VERSION=3.4.2" > "$T/ws2/state/last.env"
+before=$(cat "$WS/state/watch.env" "$WS/state/$ARCH/last.env" 2>/dev/null)
 watch built --workspace "$T/ws2"
 check "--workspace: passed to the build" build_args "3.5.1 --workspace $T/ws2 --prune 2"
 check "--workspace: state kept in that workspace" grep -q "TRIED=3.5.1" "$T/ws2/state/watch.env"
-check "--workspace: the default workspace untouched" test "$(cat "$WS/state/watch.env" "$WS/state/last.env" 2>/dev/null)" = "$before"
+check "--workspace: the default workspace untouched" test "$(cat "$WS/state/watch.env" "$WS/state/$ARCH/last.env" 2>/dev/null)" = "$before"
 
 echo "--- locks"
 built 3.5.0
@@ -161,7 +176,7 @@ check "GitHub unreachable: exit 1" rc 1
 check "GitHub unreachable: says so" has "could not ask GitHub"
 
 echo "--- fresh workspace"
-release v3.5.1 5; rm -f "$WS/state/last.env" "$WS/state/watch.env"
+release v3.5.1 5; rm -rf "$WS/state/$ARCH" "$WS/state/watch.env"
 watch built
 check "no build yet: builds the latest release" build_args "3.5.1 --prune 2"
 

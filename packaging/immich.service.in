@@ -42,8 +42,7 @@ UMask=0027
 #     ReadWritePaths="-/srv/photos"
 # External libraries are read-only to Immich; outside /home and /root nothing more is needed.
 ProtectSystem=strict
-# /data/immich: the default media directory of earlier revisions of this package.
-ReadWritePaths=-/var/lib/immich/media -/data/immich
+ReadWritePaths=-/var/lib/immich/media
 ProtectHome=read-only
 PrivateTmp=yes
 NoNewPrivileges=yes

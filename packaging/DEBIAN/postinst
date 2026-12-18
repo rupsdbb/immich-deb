@@ -59,41 +59,70 @@ case "$1" in
         elif ! runuser -u immich -- test -w "$media"; then
             echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
         fi
-        # The service sandbox (ProtectSystem=strict) allows writes to /var/lib/immich/media (and
-        # /data/immich, the default of earlier revisions) only. A media
-        # directory elsewhere needs a ReadWritePaths= drop-in. postinst writes media-location.conf
-        # once, when no drop-in covers it yet; an existing media-location.conf is the
-        # administrator's and is never rewritten (removed on purge only if still unchanged).
+        # The service sandbox (ProtectSystem=strict) allows writes to /var/lib/immich/media
+        # only. A media directory elsewhere (also /data/immich, the default of early
+        # revisions of this package) needs a ReadWritePaths= drop-in. postinst writes
+        # media-location.conf once, when the sandbox does not allow writes there yet; an
+        # existing media-location.conf is the administrator's and is never rewritten (removed
+        # on purge only if still unchanged).
         dropins=/etc/systemd/system/immich.service.d
+        # rw_allows PATH: does immich.service's sandbox allow writes to PATH (or a parent)?
+        # With systemd running, systemd's own merge of the unit and all its drop-ins answers,
+        # including resets (an empty "ReadWritePaths=" discards the entries before it).
+        # Otherwise (a chroot), and for a path with whitespace (systemctl show separates
+        # entries with spaces): the drop-ins in $dropins, read in systemd's order (by file
+        # name), with the same reset rule.
+        rw_allows() {
+            if [ -d /run/systemd/system ] && ! printf '%s' "$1" | grep -q '[[:space:]]'; then
+                systemctl daemon-reload
+                rw=$(systemctl show -p ReadWritePaths --value immich.service 2>/dev/null) || rw=""
+                set -f
+                for q in $rw; do
+                    q=${q#-}
+                    [ -n "$q" ] || continue
+                    if [ "$1" = "$q" ]; then set +f; return 0; fi
+                    case $1 in "$q"/*) set +f; return 0 ;; esac
+                done
+                set +f
+                return 1
+            fi
+            [ -d "$dropins" ] || return 1
+            set -- "$1" "$dropins"/*.conf
+            [ -f "$2" ] || return 1
+            awk -v m="$1" -v sq="'" '
+                /^[[:space:]]*[#;]/ { next }
+                /^[[:space:]]*ReadWritePaths[[:space:]]*=/ {
+                    sub(/^[^=]*=/, "")
+                    # An empty assignment resets the list.
+                    if ($0 ~ /^[[:space:]]*$/) { found = 0; next }
+                    # Split into words like systemd does: whitespace separates them,
+                    # except inside double or single quotes.
+                    v = $0 " "; w = ""; quote = ""; n = 0
+                    for (i = 1; i <= length(v); i++) {
+                        c = substr(v, i, 1)
+                        if (quote != "") { if (c == quote) quote = ""; else w = w c }
+                        else if (c == "\"" || c == sq) quote = c
+                        else if (c ~ /[[:space:]]/) { if (w != "") a[++n] = w; w = "" }
+                        else w = w c
+                    }
+                    for (i = 1; i <= n; i++) {
+                        q = a[i]; sub(/^[-+]+/, "", q); gsub(/%%/, "%", q)
+                        if (q != "" && (m == q || index(m, q "/") == 1)) found = 1
+                    }
+                }
+                END { exit !found }' "$@"
+        }
         case $media in
-            /var/lib/immich/media | /var/lib/immich/media/* | /data/immich | /data/immich/*) ;;
+            /var/lib/immich/media | /var/lib/immich/media/*) ;;
             *)
-                # Covered: the media directory, or a parent, is an entry of an active (not
-                # commented) ReadWritePaths= line in some drop-in.
-                covered=1
-                if [ -d "$dropins" ]; then
-                    for f in "$dropins"/*.conf; do
-                        [ -f "$f" ] || continue
-                        if awk -v m="$media" '
-                            /^[[:space:]]*[#;]/ { next }
-                            /^[[:space:]]*ReadWritePaths[[:space:]]*=/ {
-                                sub(/^[^=]*=/, "")
-                                n = split($0, a, /[[:space:]]+/)
-                                for (i = 1; i <= n; i++) {
-                                    q = a[i]; gsub(/"/, "", q); sub(/^[-+]+/, "", q); gsub(/%%/, "%", q)
-                                    if (q != "" && (m == q || index(m, q "/") == 1)) found = 1
-                                }
-                            }
-                            END { exit !found }' "$f"; then
-                            covered=0
-                            break
-                        fi
-                    done
-                fi
-                if [ "$covered" = 0 ]; then
+                if rw_allows "$media"; then
                     :
+                elif printf '%s' "$media" | grep -q '["\\]' || [ "$(printf '%s' "$media" | wc -l)" != 0 ]; then
+                    # systemd would read a quote or backslash in the path as quoting or an
+                    # escape: no drop-in is written for such a path.
+                    echo "immich: warning: the media directory $media contains a quote, a backslash or a line break; the package does not write a ReadWritePaths= drop-in for it. Move the media to a plain path, or allow writes there in $dropins/media-location.conf yourself (then: systemctl daemon-reload && systemctl restart immich)" >&2
                 elif [ -e "$dropins/media-location.conf" ]; then
-                    echo "immich: warning: the media directory $media is not in a ReadWritePaths= line of $dropins; Immich cannot write there until you add it to $dropins/media-location.conf (then: systemctl daemon-reload && systemctl restart immich)" >&2
+                    echo "immich: warning: the service sandbox does not allow writes to the media directory $media; Immich cannot write there until you add it to a ReadWritePaths= line in $dropins/media-location.conf (then: systemctl daemon-reload && systemctl restart immich)" >&2
                 else
                     install -d -m 0755 "$dropins"
                     # systemd expands % specifiers in unit files: write % as %%.
@@ -105,6 +134,10 @@ case "$1" in
 ReadWritePaths="-$esc"
 EOF
                     echo "immich: created $dropins/media-location.conf so the service sandbox allows writes to $media" >&2
+                    # A drop-in read after this one (its name sorts later) may reset the list.
+                    if ! rw_allows "$media"; then
+                        echo "immich: warning: a later drop-in in $dropins resets ReadWritePaths= (an empty \"ReadWritePaths=\" line), so the sandbox still does not allow writes to $media; add it after that reset (then: systemctl daemon-reload && systemctl restart immich)" >&2
+                    fi
                 fi
                 ;;
         esac
@@ -151,6 +184,11 @@ EOF
             # covers reinstalling after `apt remove`, and is a no-op when it is
             # already running or the administrator has disabled it.
             deb-systemd-invoke start immich.service >/dev/null || true
+            # The certificate renewal timer, if setup-tls --timer enabled it (deb-systemd-invoke
+            # starts only an enabled unit): prerm stops it on remove, and its enable link
+            # survives a remove, so a reinstall would otherwise leave it enabled but stopped
+            # until the next boot.
+            deb-systemd-invoke start immich-tls-renew.timer >/dev/null || true
         fi
 
         # Left behind by the prerm of early package versions (no longer used).
@@ -186,6 +224,11 @@ EOF
             systemctl unmask --runtime immich.service >/dev/null 2>&1 || true
             systemctl reset-failed immich.service >/dev/null 2>&1 || true
             deb-systemd-invoke start immich.service >/dev/null || true
+        fi
+        # (prerm also stopped the renewal timer for a removal; it does not depend on the
+        # database, so it starts again in any case, if enabled)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke start immich-tls-renew.timer >/dev/null || true
         fi
         ;;
 

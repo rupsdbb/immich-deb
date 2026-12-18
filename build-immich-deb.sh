@@ -21,8 +21,10 @@
 #   --message TEXT    extra changelog bullet (repeatable)
 #   --no-lintian      skip the Lintian check
 #   --clean           delete cached app build, staging tree and output for this version first
-#   --check           preflight only: resolve pins, compare upstream recipes, check layout
-#   --accept-upstream after reviewing a reported upstream recipe change, record it as reviewed
+#   --check           preflight only: resolve pins, review gate, compare upstream recipes, check layout
+#   --accept-upstream after reviewing the release (its notes, and the recipe diff if one is
+#                     shown), record it in upstream-reviewed/releases and, for the newest
+#                     accepted release, its recipes as the reviewed snapshot
 #   --prune N         afterwards keep only the N newest versions: their sources, application
 #                     builds, the newest package of each in out/, and the components (tools,
 #                     FFmpeg, restic, image stack, geodata, downloads) they use; everything
@@ -31,6 +33,10 @@
 # Debian revision: 1 for a new upstream version; the previous revision again if nothing
 # that goes into the package changed; previous+1 if the same upstream version is rebuilt
 # with different inputs (packaging, kit or upstream pins).
+#
+# Review gate: a release not yet listed in upstream-reviewed/releases stops the build for
+# review (exit 3), as does a change of the upstream build recipes this kit re-implements; a
+# listed release whose tag now names a different commit is refused.
 set -euo pipefail
 
 KIT=$(cd "$(dirname "$0")" && pwd)
@@ -42,6 +48,8 @@ for arg in "$@"; do case $arg in -h|--help) usage ;; esac; done
 . "$KIT/config.env"
 case "${MAINTAINER:-}" in
   ""|*@example.org*) echo "set MAINTAINER in $KIT/config.env (it goes into the package)" >&2; exit 2 ;;
+  *[!\ ]\ \<*@*\>) ;;
+  *) echo "MAINTAINER in $KIT/config.env must look like \"Name <address>\", not \"$MAINTAINER\"" >&2; exit 2 ;;
 esac
 
 VERSION=""; REVISION=""; MESSAGES=(); LINTIAN=1; CLEAN=0; CHECK_ONLY=0; ACCEPT=0; PRUNE=0
@@ -78,6 +86,8 @@ case $DEB_ARCH in
   *) echo "unsupported architecture $DEB_ARCH (amd64 and arm64 are supported)" >&2; exit 2 ;;
 esac
 export OCI_ARCH=$DEB_ARCH
+if [ -z "${DIST:-}" ]; then DIST=$(. /etc/os-release && echo "${VERSION_CODENAME:-}"); fi
+[ -n "$DIST" ] || { echo "cannot tell the Debian release; set DIST in config.env" >&2; exit 2; }
 
 # Build dependencies (Debian packages).
 NEED=(git curl ca-certificates xz-utils unzip file binutils jq python3 build-essential
@@ -112,12 +122,19 @@ if [ -z "${IMMICH_DEB_CLEAN_ENV:-}" ]; then
   exec env -i IMMICH_DEB_CLEAN_ENV=1 HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" \
     PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 TERM="${TERM:-dumb}" \
     ${IMMICH_DEB_WORKSPACE:+IMMICH_DEB_WORKSPACE="$IMMICH_DEB_WORKSPACE"} \
+    ${SOURCE_DATE_EPOCH:+SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH"} \
     setsid --wait bash "$KIT/$(basename "$0")" "${ORIG_ARGS[@]}"
 fi
 trap 'trap - INT TERM HUP; echo "interrupted; stopping all build processes" >&2; kill -TERM 0 2>/dev/null; exit 130' INT TERM HUP
+# SOURCE_DATE_EPOCH from the environment dates a new changelog entry (and so every timestamp
+# in the package); without it the entry gets the current time. Two builds of the same inputs
+# with the same SOURCE_DATE_EPOCH and the same build history (the package's changelog holds
+# every earlier entry of its workspace), e.g. both in empty workspaces, give identical packages.
+ENTRY_EPOCH=${SOURCE_DATE_EPOCH:-}; unset SOURCE_DATE_EPOCH
+[[ -z $ENTRY_EPOCH || $ENTRY_EPOCH =~ ^[0-9]+$ ]] || { echo "SOURCE_DATE_EPOCH must be a number of seconds" >&2; exit 2; }
 
 mkdir -p "$WS"; WS=$(cd "$WS" && pwd -P)   # physical path: compared with readlink -f results
-mkdir -p "$WS"/{cache/dl,cache/pnpm-store,tools,src,build,stage,out,state,logs}
+mkdir -p "$WS"/{cache/dl,cache/pnpm-store,tools,src,build,stage,out,state/"$DEB_ARCH",logs}
 exec 9>"$WS/.lock"; flock -n 9 || { echo "another build is running in $WS" >&2; exit 1; }
 # Tools must not read or write the user's own configuration (git, npm, pnpm, node-gyp).
 export HOME=$WS/xdg/home XDG_CONFIG_HOME=$WS/xdg/config XDG_CACHE_HOME=$WS/xdg/cache \
@@ -133,6 +150,7 @@ exec > >(tee -a "$LOG") 2>&1
 T0=$(date +%s)
 step() { printf '\n=== [%s +%ss] %s\n' "$(date +%T)" "$(( $(date +%s) - T0 ))" "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
+review() { printf 'STOPPED FOR REVIEW: %s\n' "$*" >&2; exit 3; }
 py() { python3 -I "$@"; }
 retry() {  # retry <attempts> cmd... : for network operations
   local n=$1 i=1; shift
@@ -214,17 +232,52 @@ if [ ! -d "$BI/server/sources" ]; then
   [ -d "$BI.part/server/sources" ] || die "base-images $BASE_IMAGES_REV has no server/sources"
   mv "$BI.part" "$BI"
 fi
-# One reviewed snapshot per major release (upstream-reviewed/v3, v4, ...), so accepting a new
-# major's recipes leaves the previous major buildable.
+# Review gate. upstream-reviewed/releases lists every reviewed release with its tag's commit:
+# a release not listed stops for review (exit 3); a listed one whose tag now names another
+# commit is refused. One reviewed recipe snapshot per major release (upstream-reviewed/v3,
+# v4, ...), so accepting a new major's recipes leaves the previous major buildable; each
+# snapshot belongs to the newest accepted release of its major.
 REVIEWED=$KIT/upstream-reviewed/v${VERSION%%.*}
+RELEASES=$KIT/upstream-reviewed/releases
+sort_releases() { LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n; }
+newest_accepted() { awk -v m="${VERSION%%.*}" 'index($1, m ".") == 1' "$RELEASES" | sort_releases | sed -n '$s/ .*//p'; }
 if [ "$ACCEPT" = 1 ]; then
-  py "$KIT/lib/drift.py" snapshot "$BI" "$SRC" "$REVIEWED"
-  echo "recorded base-images ${BASE_IMAGES_REV:0:7} and Immich v$VERSION recipes as reviewed"
+  touch "$RELEASES"
+  old=$(awk -v v="$VERSION" '$1 == v { print $2 }' "$RELEASES")
+  [ -z "$old" ] || [ "$old" = "$IMMICH_COMMIT" ] \
+    || die "release $VERSION was reviewed at commit $old; tag v$VERSION now names $IMMICH_COMMIT: refusing"
+  { awk -v v="$VERSION" '$1 != v' "$RELEASES"; echo "$VERSION $IMMICH_COMMIT"; } | sort_releases > "$RELEASES.new"
+  mv -f "$RELEASES.new" "$RELEASES"
+  # Accepting an older release (a rollback target, an upgrade baseline) keeps the newest's snapshot.
+  if [ "$(newest_accepted)" = "$VERSION" ]; then
+    py "$KIT/lib/drift.py" snapshot "$BI" "$SRC" "$REVIEWED"
+    echo "recorded release $VERSION and the base-images ${BASE_IMAGES_REV:0:7} and Immich v$VERSION recipes as reviewed (commit upstream-reviewed/)"
+  else
+    echo "recorded release $VERSION as reviewed in $RELEASES (commit it); the recipes stay those of the newest release, $(newest_accepted)"
+  fi
+fi
+pinned=$(awk -v v="$VERSION" '$1 == v { print $2 }' "$RELEASES" 2>/dev/null || true)
+if [ -z "$pinned" ]; then
+  # Shown with the release notes: what changed in the recipes since the newest reviewed release.
+  if ! py "$KIT/lib/drift.py" compare "$REVIEWED" "$BI" "$SRC" > "$WS/logs/upstream-drift.diff"; then
+    cat "$WS/logs/upstream-drift.diff"
+    echo "upstream build recipes differ from the reviewed snapshot (diff above, also in $WS/logs/upstream-drift.diff):"
+    echo "lib/build-image-stack.sh and this script re-implement them; update them to match as well"
+  fi
+  review "release $VERSION is not yet reviewed. Read its release notes:
+  https://github.com/immich-app/immich/releases/tag/v$VERSION
+then run: build-immich-deb.sh $VERSION --accept-upstream   and commit upstream-reviewed/"
+fi
+[ "$pinned" = "$IMMICH_COMMIT" ] \
+  || die "release $VERSION was reviewed at commit $pinned; tag v$VERSION now names $IMMICH_COMMIT (re-pointed upstream): refusing"
+echo "release $VERSION reviewed (commit $IMMICH_COMMIT)"
+if [ "$VERSION" != "$(newest_accepted)" ]; then
+  echo "an older accepted release (the newest is $(newest_accepted)): the recipe comparison applies to the newest only"
 elif ! py "$KIT/lib/drift.py" compare "$REVIEWED" "$BI" "$SRC" > "$WS/logs/upstream-drift.diff"; then
   cat "$WS/logs/upstream-drift.diff"
-  die "upstream build recipes changed since they were last reviewed (diff above, also in
+  review "upstream build recipes changed since they were last reviewed (diff above, also in
   $WS/logs/upstream-drift.diff). lib/build-image-stack.sh and this script re-implement those
-  recipes: update them to match, then re-run with --accept-upstream to record the review."
+  recipes: update them to match, then re-run with --accept-upstream and commit upstream-reviewed/."
 else
   echo "upstream recipes match the reviewed snapshot"
 fi
@@ -525,15 +578,27 @@ FPR=$( { echo "$IMMICH_COMMIT"; py "$KIT/lib/pins.py" "$SRC" "$MISE_PLATFORM"; e
          grep -v '^[[:space:]]*#' "$KIT/build-immich-deb.sh"
          cd "$KIT" && find packaging lib/pins.py lib/oci.py lib/build-image-stack.sh \
            lib/js-license-inventory.mjs -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum | cut -c1-16)
-LAST_VERSION=""; LAST_REVISION=""; LAST_FPR=""
-[ -f "$WS/state/last.env" ] && . "$WS/state/last.env"
-LAST_DEB=""; [ -z "$LAST_VERSION" ] || LAST_DEB=$(debver "$LAST_VERSION")-$LAST_REVISION
+# The last build of this architecture: state/<arch>/ (last.env, changelog, components).
+STATE=$WS/state/$DEB_ARCH
+# Older layout of this kit: the same files directly in state/, with LAST_VERSION. They describe
+# this package, so they are moved over once, keeping the revision and changelog.
+if [ -f "$WS/state/last.env" ] && [ ! -f "$STATE/last.env" ]; then
+  sed 's/^LAST_VERSION=/LAST_UPSTREAM=/' "$WS/state/last.env" > "$STATE/last.env"
+  for f in changelog components; do [ ! -f "$WS/state/$f" ] || mv -f "$WS/state/$f" "$STATE/$f"; done
+  rm -f "$WS/state/last.env"
+  echo "note: moved the last build's state from the older layout (state/) to $STATE"
+fi
+LAST_UPSTREAM=""; LAST_REVISION=""; LAST_FPR=""
+# shellcheck source=/dev/null
+[ -f "$STATE/last.env" ] && . "$STATE/last.env"
+# The last build's package version (release candidates in Debian form: 4.0.0-rc.1 -> 4.0.0~rc.1).
+LAST_DEB=""; [ -z "$LAST_UPSTREAM" ] || LAST_DEB=$(debver "$LAST_UPSTREAM")-$LAST_REVISION
 if [ -n "$REVISION" ]; then :
-elif [ -z "$LAST_VERSION" ] || [ "$VERSION" != "$LAST_VERSION" ]; then REVISION=1
+elif [ -z "$LAST_UPSTREAM" ] || [ "$VERSION" != "$LAST_UPSTREAM" ]; then REVISION=1
 elif [ "$FPR" = "$LAST_FPR" ]; then REVISION=$LAST_REVISION
 else REVISION=$((LAST_REVISION + 1)); fi
 DEB_VERSION=$DEB_UPSTREAM-$REVISION
-if [ -n "$LAST_VERSION" ] && dpkg --compare-versions "$DEB_VERSION" lt "$LAST_DEB"; then
+if [ -n "$LAST_DEB" ] && dpkg --compare-versions "$DEB_VERSION" lt "$LAST_DEB"; then
   die "$DEB_VERSION is older than the last build $LAST_DEB in this workspace"
 fi
 if [ "$DEB_VERSION" = "$LAST_DEB" ] && [ "$FPR" != "$LAST_FPR" ]; then
@@ -545,7 +610,15 @@ if [ ${#MESSAGES[@]} -gt 0 ] && [ "$DEB_VERSION" = "$LAST_DEB" ]; then
   die "--message needs a new changelog entry, but nothing changed since $DEB_VERSION; add --revision $((REVISION + 1))"
 fi
 
-DATE=$(date -R)
+# The new entry's date. It must be later than the entry before it (Lintian rejects an entry
+# without a new date), also when SOURCE_DATE_EPOCH is older: then one second after it, still
+# deterministic.
+epoch=${ENTRY_EPOCH:-$(date +%s)}
+if [ -f "$STATE/changelog" ]; then
+  prev=$(dpkg-parsechangelog -l "$STATE/changelog" -S Timestamp)
+  [ "$epoch" -gt "$prev" ] || epoch=$((prev + 1))
+fi
+if [ -n "$ENTRY_EPOCH" ]; then DATE=$(LC_ALL=C date -R -u -d "@$epoch"); else DATE=$(date -R -d "@$epoch"); fi
 COMPONENTS="NODE_VERSION=$NODE_VERSION FFMPEG_VERSION=$FFMPEG_VERSION RESTIC_VERSION=$RESTIC_VERSION RESTIC_PROXY_VERSION=$RESTIC_PROXY_VERSION BASE_IMAGE_TAG=$BASE_IMAGE_TAG LIBVIPS_VERSION=$LIBVIPS_VERSION SHARP_VERSION=$SHARP_VERSION"
 declare -A LABEL=([NODE_VERSION]="Node.js" [FFMPEG_VERSION]="Jellyfin FFmpeg" [RESTIC_VERSION]="restic"
   [RESTIC_PROXY_VERSION]="restic-proxy" [BASE_IMAGE_TAG]="Immich base image" [LIBVIPS_VERSION]="libvips"
@@ -593,7 +666,7 @@ export TPL_IMMICH_VERSION=$VERSION TPL_FDK_COMMIT_SHORT=${FDK_COMMIT:0:8} \
 # One changelog bullet, wrapped to Debian's 80-column limit.
 bullet() { printf '%s\n' "$*" | fold -s -w 74 | sed -e 's/ *$//' -e '1s/^/  * /' -e '2,$s/^/    /'; }
 CHANGELOG=$(mktemp)
-if [ -z "$LAST_VERSION" ]; then
+if [ -z "$LAST_UPSTREAM" ]; then
   subst "$KIT/packaging/doc/changelog-initial.in" > "$CHANGELOG"
   if [ ${#MESSAGES[@]} -gt 0 ]; then   # insert extra bullets before the trailer's blank line
     for m in "${MESSAGES[@]}"; do bullet "$m"; done > "$CHANGELOG.msg"
@@ -606,23 +679,23 @@ PYEOF
     rm -f "$CHANGELOG.msg"
   fi
 elif [ "$DEB_VERSION" = "$LAST_DEB" ]; then
-  cp "$WS/state/changelog" "$CHANGELOG"        # identical inputs: unchanged changelog
+  cp "$STATE/changelog" "$CHANGELOG"        # identical inputs: unchanged changelog
 else
   {
     echo "immich ($DEB_VERSION) $DIST; urgency=medium"; echo
-    if [ "$VERSION" != "$LAST_VERSION" ]; then
+    if [ "$VERSION" != "$LAST_UPSTREAM" ]; then
       bullet "New upstream release $VERSION (commit $IMMICH_COMMIT)."
     else
       bullet "Rebuild of $VERSION with updated packaging or pins."
     fi
-    LASTC=$(cat "$WS/state/components" 2>/dev/null || true)
+    LASTC=$(cat "$STATE/components" 2>/dev/null || true)
     for kv in $COMPONENTS; do
       k=${kv%%=*}; new=${kv#*=}; old=$(tr ' ' '\n' <<<"$LASTC" | sed -n "s/^$k=//p")
       [ -n "$old" ] && [ "$old" != "$new" ] && bullet "${LABEL[$k]}: $old -> $new."
     done
     for m in "${MESSAGES[@]}"; do bullet "$m"; done
     echo; echo " -- $MAINTAINER  $DATE"; echo
-    cat "$WS/state/changelog"
+    cat "$STATE/changelog"
   } > "$CHANGELOG"
 fi
 dpkg-parsechangelog -l "$CHANGELOG" -S Version | grep -qx "$DEB_VERSION" || die "changelog does not parse"
@@ -718,6 +791,18 @@ gzip -9n -c "$KIT/packaging/usr/share/man/man8/immich-admin.8" > "$ST/usr/share/
 install -m 0755 "$KIT/packaging/usr/sbin/immich-nginx" "$ST/usr/sbin/immich-nginx"
 bash -n "$ST/usr/sbin/immich-nginx" || die "immich-nginx has a syntax error"
 gzip -9n -c "$KIT/packaging/usr/share/man/man8/immich-nginx.8" > "$ST/usr/share/man/man8/immich-nginx.8.gz"
+# The manual pages are written by hand (fuller than --help); every subcommand and option a
+# tool's help text names must appear in its page, so the two cannot drift apart unnoticed.
+for tool in immich-nginx immich-admin; do
+  help=$(awk 'NR > 2 { if (!/^#/) exit; print }' "$KIT/packaging/usr/sbin/$tool")
+  page=$(sed 's/\\-/-/g' "$KIT/packaging/usr/share/man/man8/$tool.8")
+  missing=()
+  for w in $(sed -nE "s/^#[[:space:]]+(sudo )?$tool ([a-z][a-z-]*).*/\2/p" <<<"$help") \
+           $(grep -oE -- '--[a-z][a-z-]*' <<<"$help" | sort -u); do
+    grep -qwF -- "$w" <<<"$page" || missing+=("$w")
+  done
+  [ ${#missing[@]} -eq 0 ] || die "packaging/usr/share/man/man8/$tool.8 does not describe ${missing[*]} (named in $tool's help)"
+done
 install -d -m 0755 "$ST/usr/share/immich"
 install -m 0644 "$KIT"/packaging/usr/share/immich/{nginx-site.conf.in,nginx.env} "$ST/usr/share/immich/"
 install -m 0644 "$KIT"/packaging/immich-tls-renew.{service,timer} "$ST/usr/lib/systemd/system/"
@@ -843,28 +928,49 @@ dpkg-deb --fsys-tarfile "$IDEB" >/dev/null || die "the package just built does n
 
 if [ "$LINTIAN" = 1 ]; then
   step "Lintian"
-  rc=0; lintian --tag-display-limit 0 "$IDEB" > "$IDEB.lintian" 2>&1 || rc=$?
-  # 1 = it reported tags (judged below); anything higher = Lintian itself failed.
-  [ "$rc" -le 1 ] || { tail -5 "$IDEB.lintian"; die "Lintian did not run (exit $rc); the package stays in $INC"; }
+  # Info and pedantic tags are shown too; only errors and warnings fail the build.
+  rc=0; lintian -I --pedantic --tag-display-limit 0 "$IDEB" > "$IDEB.lintian" 2>&1 || rc=$?
+  # 1 = it reported tags (judged below); anything higher without tag lines = Lintian failed.
+  if [ "$rc" -gt 1 ] && ! grep -qE '^[EWIPXCO]: ' "$IDEB.lintian"; then
+    tail -5 "$IDEB.lintian"; die "Lintian did not run (exit $rc); the package stays in $INC"
+  fi
   if grep -qE '^[EW]: ' "$IDEB.lintian"; then
     grep -E '^[EW]: ' "$IDEB.lintian" | awk '{print $1, $3}' | sort | uniq -c
     cp "$IDEB.lintian" "$DEB.lintian"
     rm -rf "$INC"   # so a rejected package cannot be published
     die "Lintian reported errors/warnings (see $DEB.lintian); package removed, state not updated"
   fi
-  echo "Lintian: clean"
+  if grep -qE '^[IP]: ' "$IDEB.lintian"; then
+    echo "Lintian: no errors or warnings; info/pedantic:"
+    grep -E '^[IP]: ' "$IDEB.lintian" | awk '{print $1, $3}' | sort | uniq -c
+  else
+    echo "Lintian: clean (-I --pedantic)"
+  fi
 fi
 # Every check passed: into out/, the package last (its .sha256 is what publish compares).
 (cd "$INC" && sha256sum "$(basename "$IDEB")") > "$IDEB.sha256"
+# Provenance manifest. The kit commit is "<commit>+dirty" when uncommitted changes went into
+# the build, and empty when the kit is not a git checkout.
+KIT_COMMIT=""
+if command -v git >/dev/null && git -C "$KIT" -c safe.directory="$KIT" rev-parse HEAD >/dev/null 2>&1; then
+  KIT_COMMIT=$(git -C "$KIT" -c safe.directory="$KIT" rev-parse HEAD)
+  # untracked files too: one in packaging/ or lib/ goes into the build (ignored ones do not count)
+  [ -z "$(git -C "$KIT" -c safe.directory="$KIT" status --porcelain)" ] || KIT_COMMIT+="+dirty"
+fi
+PROV_DEB=$(basename "$IDEB") PROV_DEB_SHA256=$(cut -d' ' -f1 "$IDEB.sha256") PROV_DEB_VERSION=$DEB_VERSION \
+PROV_DEB_ARCH=$DEB_ARCH PROV_DIST=$DIST PROV_SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH PROV_VERSION=$VERSION \
+PROV_COMMIT=$IMMICH_COMMIT PROV_BASE_IMAGES_REV=$BASE_IMAGES_REV PROV_COMPONENTS=$COMPONENTS \
+PROV_KIT_COMMIT=$KIT_COMMIT PROV_FPR=$FPR PROV_BUILDINFO=$IDEB.buildinfo \
+  py "$KIT/lib/provenance.py" > "$IDEB.provenance.json" || die "could not write the provenance manifest"
 for f in "$IDEB".*; do mv -f "$f" "$WS/out/"; done
 mv -f "$IDEB" "$DEB"
 rmdir "$INC"
 cat "$DEB.sha256"
 
 # ----------------------------------------------------------------------------- state
-cp "$CHANGELOG" "$WS/state/changelog"; rm -f "$CHANGELOG"
-echo "$COMPONENTS" > "$WS/state/components"
-printf 'LAST_VERSION=%s\nLAST_REVISION=%s\nLAST_FPR=%s\n' "$VERSION" "$REVISION" "$FPR" > "$WS/state/last.env"
+cp "$CHANGELOG" "$STATE/changelog"; rm -f "$CHANGELOG"
+echo "$COMPONENTS" > "$STATE/components"
+printf 'LAST_UPSTREAM=%s\nLAST_REVISION=%s\nLAST_FPR=%s\n' "$VERSION" "$REVISION" "$FPR" > "$STATE/last.env"
 # The staging tree is only needed until the package is built and checked (~1 GB).
 rm -rf "$ST"
 # shellcheck source=lib/prune.sh

@@ -445,7 +445,10 @@
     buildOutcome = null;
     const build = KIT + "/build-immich-deb.sh";
     let r = await runTask(`Preflight for ${ver}`, [build, ver, "--check"]);
-    if (r.code !== 0 && /upstream build recipes changed since they were last reviewed/.test(r.out)) {
+    if (r.code !== 0 && /release \S+ is not yet reviewed/.test(r.out)) {
+      if (!(await reviewRelease(ver))) { banner("error", "Not started", ` release ${ver} was not accepted.`); return; }
+      r = await runTask(`Recording the review for ${ver}`, [build, ver, "--check", "--accept-upstream"]);
+    } else if (r.code !== 0 && /upstream build recipes changed since they were last reviewed/.test(r.out)) {
       if (!(await reviewDrift(ver))) { banner("error", "Not started", " upstream changes were not accepted."); return; }
       r = await runTask(`Recording the review for ${ver}`, [build, ver, "--check", "--accept-upstream"]);
     }
@@ -477,6 +480,25 @@
       ok: "Accept and build",
       danger: true,
     });
+  }
+
+  // A release the kit has not built before: its release notes, and the recipe diff if any.
+  async function reviewRelease(ver) {
+    const url = `https://github.com/immich-app/immich/releases/tag/v${ver}`;
+    const link = el("a", null, url);
+    link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    const linkLine = el("p"); linkLine.append(link);
+    const diff = await capture(["cat", ST.workspace.path + "/logs/upstream-drift.diff"]);
+    const parts = [
+      `Immich ${ver} has not been reviewed for this kit yet. Read its release notes (breaking changes, database migrations, new requirements) before building it:`,
+      linkLine,
+    ];
+    if (diff.out.trim()) {
+      parts.push("It also changes build recipes the kit re-implements (diff below): accept only if you have checked that the kit still builds the same thing; if unsure, ask before accepting.");
+      parts.push(el("pre", null, diff.out.slice(0, 60000)));
+    }
+    parts.push("Accepting records the release and its commit in the kit's upstream-reviewed/ folder; commit that change afterwards.");
+    return confirmDialog({ title: `Review Immich ${ver}`, parts, ok: "Accept and build", danger: true });
   }
 
   async function stopBuild() {
