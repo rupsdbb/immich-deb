@@ -59,14 +59,14 @@ case "$1" in
         elif ! runuser -u immich -- test -w "$media"; then
             echo "immich: warning: the immich user cannot write to $media (IMMICH_MEDIA_LOCATION)" >&2
         fi
-        # The service sandbox (ProtectSystem=strict) allows writes to /var/lib/immich/media (and
-        # /data/immich, the default of earlier revisions) only. A media
-        # directory elsewhere needs a ReadWritePaths= drop-in. postinst writes media-location.conf
+        # The service sandbox (ProtectSystem=strict) allows writes to /var/lib/immich/media
+        # only. A media directory elsewhere (also /data/immich, the default of early
+        # revisions of this package) needs a ReadWritePaths= drop-in. postinst writes media-location.conf
         # once, when no drop-in covers it yet; an existing media-location.conf is the
         # administrator's and is never rewritten (removed on purge only if still unchanged).
         dropins=/etc/systemd/system/immich.service.d
         case $media in
-            /var/lib/immich/media | /var/lib/immich/media/* | /data/immich | /data/immich/*) ;;
+            /var/lib/immich/media | /var/lib/immich/media/*) ;;
             *)
                 # Covered: the media directory, or a parent, is an entry of an active (not
                 # commented) ReadWritePaths= line in some drop-in.

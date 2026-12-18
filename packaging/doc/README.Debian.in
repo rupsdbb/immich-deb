@@ -66,9 +66,9 @@ Sandbox and ImageMagick policy
   nodes, NVIDIA, Rockchip mpp_service and dma_heap).
   `systemd-analyze security immich` lists every setting.
 
-  Installations from earlier revisions of this package keep their media
-  directory /data/immich (their immich.env names it); the sandbox allows
-  it as well. A media directory elsewhere (IMMICH_MEDIA_LOCATION) must be
+  The package itself uses only /var/lib/immich/media. A media directory
+  elsewhere (IMMICH_MEDIA_LOCATION), also /data/immich of installations
+  from early revisions of this package, must be
   writable in the sandbox. When it is set before the package is installed or
   upgraded and no drop-in covers it yet, postinst creates
   /etc/systemd/system/immich.service.d/media-location.conf for it. That

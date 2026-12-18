@@ -122,6 +122,21 @@ t "  and the renewed certificate is served" bash -c "$(declare -f served); CA=$C
 t "$OLDV stays in the repository (rollback)" bash -c "apt-cache madison immich | grep -q ' $OLDV '"
 t "no leftover dpkg files in /etc/immich" bash -c "! find /etc/immich -name '*.dpkg-*' | grep -q ."
 
+
+echo "--- media outside /var/lib/immich/media (/data/immich of early revisions)"
+# The unit allows writes to /var/lib/immich/media only; an installation whose immich.env still
+# names /data/immich gets a ReadWritePaths= drop-in from postinst. (Immich is not restarted:
+# only postinst's handling of the setting is checked, then everything is put back.)
+MLC=/etc/systemd/system/immich.service.d/media-location.conf
+t "the unit names no /data/immich" bash -c "! systemctl cat immich.service | grep -q /data/immich"
+cp -p "$ENV" "$T/immich.env.saved"
+install -d -o immich -g immich -m 0750 /data/immich/upload
+sed -i '/^IMMICH_MEDIA_LOCATION=/d' "$ENV"; echo 'IMMICH_MEDIA_LOCATION=/data/immich/upload' >> "$ENV"
+t "postinst configure with media in /data/immich/upload" /var/lib/dpkg/info/immich.postinst configure "$NEWV"
+t "  creates a drop-in for it" grep -qx 'ReadWritePaths="-/data/immich/upload"' "$MLC"
+t "  which the unit applies" bash -c "systemctl show -p ReadWritePaths immich | grep -q /data/immich/upload"
+cp -p "$T/immich.env.saved" "$ENV"; rm -f "$MLC"; rm -rf /data/immich; rmdir /data 2>/dev/null || true; systemctl daemon-reload
+
 wipe
 printf '\n########## %s passed, %s failed\n' "$P" "$F"
 for f in "${FAILS[@]}"; do echo "  FAILED: $f"; done

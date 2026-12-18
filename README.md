@@ -382,8 +382,9 @@ extensions, VectorChord added to `shared_preload_libraries` in `conf.d/immich-vc
 merged with any libraries already listed, and PostgreSQL restarted once) in Debian's
 PostgreSQL 17 `main` cluster, and starts `immich.service` on port 2283. Photos and videos go
 to `/var/lib/immich/media` (`IMMICH_MEDIA_LOCATION` in `immich.env`; created on the first
-installation only; later upgrades never change its owner, permissions or mount; installations
-from earlier revisions keep `/data/immich`, which their `immich.env` names), settings to `/etc/immich/immich.env` (older revisions used
+installation only; later upgrades never change its owner, permissions or mount; an
+installation from an early revision keeps `/data/immich`, which its `immich.env` names, and
+gets a sandbox drop-in for it), settings to `/etc/immich/immich.env` (older revisions used
 `/opt/immich/config`; the upgrade moves the folder there), logs to the
 journal (`journalctl -u immich`). `pigz` is recommended (installed by default): Immich's own
 nightly database backups use it for faster compression when it is present. When PostgreSQL
@@ -395,7 +396,7 @@ database like an upgrade, using the release Immich recorded in it). The package 
 the PostgreSQL 17 `main` cluster, also when an older cluster from a Debian 12 upgrade is
 still present, and writes that cluster's port into `immich.env`. Immich runs in a systemd
 sandbox (read-only filesystem except the media directory, no capabilities,
-system-call filter; a media directory outside `/var/lib/immich/media` and `/data/immich` gets a `ReadWritePaths` drop-in
+system-call filter; a media directory outside `/var/lib/immich/media` gets a `ReadWritePaths` drop-in
 from postinst), and the bundled ImageMagick uses Immich's hardened `policy.xml`, so an uploaded
 file cannot make it run programs or fetch URLs. Machine learning, the sandbox, upgrades and
 rollback: `/usr/share/doc/immich/README.Debian`.
