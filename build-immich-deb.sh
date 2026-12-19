@@ -239,7 +239,12 @@ fi
 # snapshot belongs to the newest accepted release of its major.
 REVIEWED=$KIT/upstream-reviewed/v${VERSION%%.*}
 RELEASES=$KIT/upstream-reviewed/releases
-sort_releases() { LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n; }
+# Oldest first: by major, minor, patch; a pre-release (4.0.0-rc.1) before its final release
+# (as Debian orders 4.0.0~rc.1), pre-releases in version order (rc.2 before rc.10).
+sort_releases() {
+  awk '{ split($1, v, /[.-]/); print v[1], v[2], v[3], (index($1, "-") ? 0 : 1), $0 }' |
+    LC_ALL=C sort -k1,1n -k2,2n -k3,3n -k4,4n -k5,5V | cut -d' ' -f5-
+}
 newest_accepted() { awk -v m="${VERSION%%.*}" 'index($1, m ".") == 1' "$RELEASES" | sort_releases | sed -n '$s/ .*//p'; }
 if [ "$ACCEPT" = 1 ]; then
   touch "$RELEASES"
