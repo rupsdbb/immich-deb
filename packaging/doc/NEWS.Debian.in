@@ -1,0 +1,31 @@
+immich (4.0.0-1) trixie; urgency=medium
+
+  Immich 4.0 has breaking changes. Its migration guide is at
+  https://immich.app/blog/v4-migration; what matters for this package:
+
+  - Mobile apps: version 2 of the Immich app cannot connect to a 4.0
+    server. Update the apps to version 3 or 4 before upgrading.
+  - Security headers are on by default (IMMICH_HELMET_FILE=true): Immich
+    sends a Content-Security-Policy, HSTS and frame headers. A custom map
+    style from another host needs that host in a custom helmet file, and
+    the web app can no longer be shown in a frame of another site.
+  - New shared links do not allow uploads unless you enable it.
+  - Every administration setting can now also be set in
+    /etc/immich/immich.env as IMMICH_CONFIG_<PATH> (for example
+    IMMICH_CONFIG_NOTIFICATIONS_APPRISE_PASSWORD). A setting given there
+    becomes read-only in the web UI. This package saves its own default
+    (machine learning off) in the database instead, so it stays editable.
+  - A separately run machine-learning service downloads new models
+    (MACHINE_LEARNING_MODEL_REVISION now defaults to v2; set it to main
+    on that service to keep the old ones).
+  - Scripts and third-party clients using the API: several endpoints and
+    fields changed (OpenAPI 3.1, empty strings sent as null, form bodies
+    only where needed); see the migration guide.
+  - The database stays in Debian's PostgreSQL 17 cluster. Immich
+    recommends PostgreSQL 18 or later and plans to deprecate older
+    versions in 5.0; nothing changes for 4.0.
+
+  The upgrade dumps the database first, as before. Going back to 3.x means
+  restoring that dump (README.Debian, "Upgrades and rollback").
+
+ -- @MAINTAINER@  Sat, 19 Dec 2026 12:00:00 +0000

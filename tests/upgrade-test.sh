@@ -104,7 +104,10 @@ t "  and is active (systemd)" systemctl is-active --quiet immich
 t "the admin account survives (logs in)" login
 t "the immich.env edit survives" bash -c "[ \"\$(sha256sum $ENV | cut -d' ' -f1)\" = '$ENV_SUM' ]"
 t "the systemd drop-in survives and applies" bash -c "test -f $DROPIN && systemctl show -p Environment immich | grep -q UPGRADE_TEST_DROPIN=kept"
-t "the machine-learning setting survives (${ML:-none})" bash -c "[ \"\$(PGCLUSTER=17/main runuser -u postgres -- psql -X -q -tA -d immich -c \"SELECT value #>> '{machineLearning,enabled}' FROM system_metadata WHERE key = 'system-config'\")\" = '$ML' ]"
+# A chosen value stays as it was. Unset before (3.x turned machine learning off through the
+# unit's environment): from 4.0 on, the package saves it as off once (apply-defaults).
+ML_WANT=$ML; [ -n "$ML" ] || [ "${OLDV%%.*}" -ge 4 ] || [ "${NEWV%%.*}" -lt 4 ] || ML_WANT=false
+t "the machine-learning setting survives (${ML:-none}${ML_WANT:+ -> $ML_WANT})" bash -c "[ \"\$(PGCLUSTER=17/main runuser -u postgres -- psql -X -q -tA -d immich -c \"SELECT value #>> '{machineLearning,enabled}' FROM system_metadata WHERE key = 'system-config'\")\" = '$ML_WANT' ]"
 if [ "${OLDV%-*}" != "${NEWV%-*}" ]; then
   t "a pre-upgrade dump of the database was taken (${OLDV%-*} -> ${NEWV%-*})" \
     bash -c "ls /var/lib/immich/media/backups/pre-upgrade/immich-${OLDV}-to-${NEWV}-*.dump"

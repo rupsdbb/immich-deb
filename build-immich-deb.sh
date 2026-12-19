@@ -341,9 +341,13 @@ if [ "$HAS_NATIVE_NODE" = 1 ]; then
     rm -rf "$RUST_DIR" "$RUST_DIR.part"; mkdir -p "$RUST_DIR.part"
     G=$(mktemp -d); chmod 0700 "$G"
     retry 3 curl -fsSL -o "$G/key.asc" https://static.rust-lang.org/rust-key.gpg.ascii
-    gpg --batch --quiet --homedir "$G" --import "$G/key.asc" 2>/dev/null
-    gpg --batch --homedir "$G" --export "$RUST_KEY_FPR" > "$G/rust.gpg"
-    [ -s "$G/rust.gpg" ] || die "the Rust release key $RUST_KEY_FPR is not in rust-key.gpg.ascii"
+    # The file must hold exactly the pinned key. Read and converted without importing it: an
+    # import starts gpg-agent, which a minimal build host lacks (gpg then exits 2).
+    fprs=$(gpg --batch --homedir "$G" --show-keys --with-colons "$G/key.asc" 2>/dev/null |
+           awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }' | paste -sd' ')
+    [ "$fprs" = "$RUST_KEY_FPR" ] \
+      || die "rust-key.gpg.ascii does not hold exactly the Rust release key $RUST_KEY_FPR (found: ${fprs:-none})"
+    gpg --batch --homedir "$G" --dearmor < "$G/key.asc" > "$G/rust.gpg"
     for c in rustc cargo rust-std; do
       f=$c-$RUST_VERSION-$RUST_TRIPLE.tar.xz
       [ -f "$WS/cache/dl/$f" ] || retry 3 curl -fsSL -o "$WS/cache/dl/$f" "https://static.rust-lang.org/dist/$f"
@@ -362,6 +366,7 @@ fi
 # ----------------------------------------------------------------------------- image stack
 # Before the application: Immich 4.0's native module is compiled against this libvips.
 step "Image stack for base-images ${BASE_IMAGES_REV:0:7}"
+# shellcheck disable=SC2034  # LIBULTRAHDR_VERSION: set by the loop below (declare), read through ${!v}
 LIBULTRAHDR_VERSION=none; HAS_ULTRAHDR=0; [ -f "$BI/server/sources/libultrahdr.json" ] && HAS_ULTRAHDR=1
 for n in libvips libheif libjxl libraw imagemagick libultrahdr; do
   [ -f "$BI/server/sources/$n.json" ] || continue
@@ -843,6 +848,8 @@ install -d -m 0755 "$DOC/ffmpeg" "$DOC/fdk-aac-stripped" "$DOC/image-stack"
 subst "$KIT/packaging/doc/copyright.in" > "$DOC/copyright"
 subst "$KIT/packaging/doc/README.Debian.in" > "$DOC/README.Debian"
 gzip -9n -c "$CHANGELOG" > "$DOC/changelog.Debian.gz"
+# Upgrade notes that apt-listchanges shows (Immich 4.0's breaking changes): 4.x packages only.
+if [ "${VERSION%%.*}" -ge 4 ]; then subst "$KIT/packaging/doc/NEWS.Debian.in" | gzip -9n > "$DOC/NEWS.Debian.gz"; fi
 cp "$DOCS/ffmpeg/"* "$DOC/ffmpeg/"
 cp "$DOCS/fdk-aac-stripped/"* "$DOC/fdk-aac-stripped/"
 if [ "$HAS_FUTO" = 1 ]; then cp "$DOCS/LICENSE-FUTO-Source-First-1.1" "$DOCS/LICENSE-restic" "$DOC/"; fi
